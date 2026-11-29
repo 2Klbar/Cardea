@@ -143,6 +143,41 @@ pub struct Host {
     pub keyrings: Option<PathBuf>,
     /// `links.outgoing`: the link FIFO and the guest opener.
     pub links: Option<(PathBuf, PathBuf)>,
+    /// The host's CPU cores, for `security.cpu_limit_percent`.
+    pub cpus: u32,
+}
+
+/// The CPU period of the limits, in µs (the kernel's default).
+const CPU_PERIOD: u64 = 100_000;
+
+/// The OCI `LinuxResources` of a sandbox's limits: one builder for the container's creation and for a live
+/// update (`POST /libpod/containers/{name}/update`, same fields in Podman 4.4 and 5). At creation an unset limit
+/// is left out; in an `update`, an unset RAM or CPU limit is sent as "no limit" (`-1`). Swap follows Podman's
+/// `--memory` rule: as much again as the RAM limit.
+pub fn resources(c: &Config, cpus: u32, update: bool) -> Value {
+    let l = c.security.limits();
+    let mut r = json!({});
+    match l.ram_gb {
+        Some(gb) => {
+            let bytes = u64::from(gb) << 30;
+            r["memory"] = json!({ "limit": bytes, "swap": 2 * bytes });
+        }
+        None if update => r["memory"] = json!({ "limit": -1, "swap": -1 }),
+        None => {}
+    }
+    match l.cpu_percent {
+        Some(p) => {
+            let quota = u64::from(p) * u64::from(cpus.max(1)) * CPU_PERIOD / 100;
+            r["cpu"] = json!({ "quota": quota, "period": CPU_PERIOD });
+        }
+        None if update => r["cpu"] = json!({ "quota": -1, "period": CPU_PERIOD }),
+        None => {}
+    }
+    // Taking the process limit off is not sent: Podman's default comes back at the next start.
+    if let Some(n) = l.pids {
+        r["pids"] = json!({ "limit": n });
+    }
+    r
 }
 
 /// The sandbox's runtime folder: a private tmpfs holding the Wayland socket, the session bus, the X cookie.
@@ -348,8 +383,9 @@ pub fn app(c: &Config, h: &Host) -> Value {
         "mounts": mounts,
         "volumes": volumes,
     });
-    if let Some(gb) = c.security.ram_limit_gb {
-        spec["resource_limits"] = json!({ "memory": { "limit": u64::from(gb) << 30 } });
+    let limits = resources(c, h.cpus, false);
+    if limits != json!({}) {
+        spec["resource_limits"] = limits;
     }
     if !h.devices.is_empty() {
         spec["devices"] = json!(
@@ -401,6 +437,7 @@ mod tests {
             x11_host: None,
             keyrings: None,
             links: None,
+            cpus: 8,
         }
     }
 
@@ -519,6 +556,34 @@ mod tests {
         );
         assert_eq!(app["resource_limits"]["memory"]["limit"], 4u64 << 30);
         assert_eq!(app["seccomp_profile_path"], "unconfined");
+    }
+
+    #[test]
+    fn resource_limits() {
+        let mut c = config();
+        // None set: nothing at creation (Podman's defaults), "no limit" for RAM and CPU in an update.
+        assert!(app(&c, &host(None)).get("resource_limits").is_none());
+        let off = resources(&c, 8, true);
+        assert_eq!(off["memory"]["limit"], -1);
+        assert_eq!(off["cpu"]["quota"], -1);
+        assert!(off.get("pids").is_none());
+        // All set: the same at creation and in an update.
+        c.security.ram_limit_gb = Some(4);
+        c.security.cpu_limit_percent = Some(50);
+        c.security.pids_limit = Some(1024);
+        let created = app(&c, &host(None))["resource_limits"].clone();
+        assert_eq!(created, resources(&c, 8, true));
+        assert_eq!(created["memory"]["swap"], 8u64 << 30);
+        // 50 % of 8 cores: 4 cores' worth of time per period.
+        assert_eq!(created["cpu"]["quota"], 400_000);
+        assert_eq!(created["cpu"]["period"], 100_000);
+        assert_eq!(created["pids"]["limit"], 1024);
+        c.security.ram_limit_gb = None;
+        assert!(
+            app(&c, &host(None))["resource_limits"]
+                .get("memory")
+                .is_none()
+        );
     }
 
     #[test]

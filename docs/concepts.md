@@ -51,6 +51,7 @@ setting of an Untrusted sandbox asks for confirmation and shows a warning.
 | Blocked network traffic | Rejected: programs know at once that it was refused | Dropped: programs only see a timeout |
 | Keyring | Unlocked automatically | Off |
 | Clipboard | Shared | Off |
+| RAM, CPU, processes | No limit | 4 GB, 50 % of the computer, 1024 processes ([Resource limits](security.md#resource-limits)) |
 | KVM, seccomp off, firewall off, host X11 | Off; allowed after confirmation | Off; allowed after confirmation, with a warning at every start |
 
 ## Capabilities

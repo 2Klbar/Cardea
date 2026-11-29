@@ -323,7 +323,14 @@ pub struct Security {
     pub seccomp: bool,
     /// Isolated UID (`--userns=auto`) instead of the user's own (`keep-id`).
     pub isolated_uid: bool,
+    /// Most memory the sandbox may use, in GB; `None`: no limit.
     pub ram_limit_gb: Option<u32>,
+    /// Most CPU time, in percent of all the host's cores together (1–100); `None`: no limit.
+    #[serde(default)]
+    pub cpu_limit_percent: Option<u8>,
+    /// Most processes and threads at once (64 or more); `None`: Podman's default.
+    #[serde(default)]
+    pub pids_limit: Option<u32>,
 }
 
 impl Default for Security {
@@ -332,8 +339,35 @@ impl Default for Security {
             seccomp: true,
             isolated_uid: false,
             ram_limit_gb: None,
+            cpu_limit_percent: None,
+            pids_limit: None,
         }
     }
+}
+
+impl Security {
+    /// The resource limits alone (RAM, CPU, processes).
+    pub fn limits(&self) -> Limits {
+        Limits {
+            ram_gb: self.ram_limit_gb,
+            cpu_percent: self.cpu_limit_percent,
+            pids: self.pids_limit,
+        }
+    }
+
+    pub fn set_limits(&mut self, l: Limits) {
+        self.ram_limit_gb = l.ram_gb;
+        self.cpu_limit_percent = l.cpu_percent;
+        self.pids_limit = l.pids;
+    }
+}
+
+/// A sandbox's resource limits; `None`: no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub ram_gb: Option<u32>,
+    pub cpu_percent: Option<u8>,
+    pub pids: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

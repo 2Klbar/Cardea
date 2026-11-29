@@ -6,8 +6,8 @@ Cardea 1.0 ships as two packages, for amd64 (x86_64):
 
 | Package | For | Install with |
 |---|---|---|
-| `cardea_1.0.0_amd64.deb` | Debian 13 (trixie) and later | `sudo apt install ./cardea_1.0.0_amd64.deb` |
-| `cardea-1.0.0-1.x86_64.rpm` | Fedora 41 and later | `sudo dnf install ./cardea-1.0.0-1.x86_64.rpm` |
+| `cardea_1.1.0_amd64.deb` | Debian 13 (trixie) and later | `sudo apt install ./cardea_1.1.0_amd64.deb` |
+| `cardea-1.1.0-1.x86_64.rpm` | Fedora 41 and later | `sudo dnf install ./cardea-1.1.0-1.x86_64.rpm` |
 
 The package manager installs what Cardea needs (Podman, `passt`, `catatonit`, the sub-UID tools). The package
 then enables, for every user, Podman's API socket (`podman.socket`) and the Cardea daemon (`cardea.service`); both start with the next
@@ -45,11 +45,13 @@ users. `cardea doctor` shows the command to add them when they are missing.
 ## Checking an installation
 
 `/usr/share/cardea/selftest.sh` checks that sandboxes work on this computer. It builds two throw-away sandboxes
-(`selftest-a`, `selftest-b`), checks isolation, the home, shared folders, the firewall, failure handling, apps,
-services, packages, the keyring and the tray, deletes them and writes a report (`cardea-selftest-<date>.md`, your
+(`selftest-a-<run>`, `selftest-b-<run>`, where `<run>` is a random id of this run), checks isolation, private files,
+the home, shared folders, the firewall, resource limits, failure handling, apps, services, packages, the keyring
+and the tray, deletes what it made (only that: your own sandboxes, profiles and containers are never touched) and
+writes a report (`cardea-selftest-<date>.md`, your
 home path shown as `~`). The report is rewritten after each check, so a run that crashes or is stopped still
 leaves one, marked incomplete. It takes 10 to 20 minutes; `--quick` skips the image rebuilds, `--claude` also builds a
-full Claude sandbox (much longer), `--keep` keeps the test sandboxes.
+full Claude sandbox (much longer), `--keep` keeps what the run made.
 
 ## Upgrading
 

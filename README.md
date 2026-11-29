@@ -23,8 +23,8 @@ Use it for an AI coding agent, a CAD tool, a browser for untrusted sites, or an 
 
    | System | Command |
    |---|---|
-   | Debian 13 or later | `sudo apt install ./cardea_1.0.0_amd64.deb` |
-   | Fedora 41 or later | `sudo dnf install ./cardea-1.0.0-1.x86_64.rpm` |
+   | Debian 13 or later | `sudo apt install ./cardea_1.1.0_amd64.deb` |
+   | Fedora 41 or later | `sudo dnf install ./cardea-1.1.0-1.x86_64.rpm` |
 
 2. **Log out and back in** once: the daemon and Podman's socket then start with your session.
 3. **Check** the computer: `cardea doctor` says what is missing and how to fix it.

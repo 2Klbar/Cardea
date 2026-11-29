@@ -19,7 +19,9 @@ use serde_json::json;
 use std::os::unix::process::CommandExt;
 
 use crate::podman::{Client, Lines, Output};
-use crate::{BoxFuture, Engine, Exec, Progress, Sandbox, Started, Watch, folders, net};
+use crate::{
+    BoxFuture, Engine, Exec, Progress, Sandbox, Started, Watch, files, folders, host_cpus, net,
+};
 
 /// Run in a throw-away container of the base image: the exit code names its package manager.
 const DETECT: &str = "command -v apt-get >/dev/null && exit 10; command -v dnf >/dev/null && exit 11; \
@@ -284,10 +286,14 @@ impl PodmanEngine {
     /// Writes the ruleset where the sidecar reads it and applies it (atomically: all or nothing).
     async fn apply(&self, sb: &Sandbox<'_>, rules: &str) -> Result<(), String> {
         let dir = sb.folder.join("state/netguard");
-        let tmp = dir.join(".rules.nft");
-        std::fs::write(&tmp, rules)
-            .and_then(|()| std::fs::rename(&tmp, dir.join(firewall::RULES_FILE)))
-            .map_err(|e| format!("cannot write the firewall rules in {}: {e}", dir.display()))?;
+        // Readable by the sidecar's root, which an isolated sandbox does not map to you; the `0700` sandbox folder
+        // keeps other host users out.
+        files::write_file(
+            &dir.join(firewall::RULES_FILE),
+            rules.as_bytes(),
+            files::PUBLIC_FILE,
+        )
+        .map_err(|e| format!("cannot write the firewall rules in {}: {e}", dir.display()))?;
         let file = format!("{}/{}", firewall::RULES_DIR, firewall::RULES_FILE);
         let (code, _, err) = self
             .run_in(&spec::netguard_name(&sb.config.id), &["nft", "-f", &file])
@@ -395,7 +401,7 @@ impl PodmanEngine {
     }
 
     async fn home_in_use(&self, id: &str, home: &Path) -> Result<(), String> {
-        let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+        let home = files::canonical(home);
         let ours = spec::pod_name(id);
         for c in self.client.containers().await? {
             let name = c.names.first().cloned().unwrap_or_default();
@@ -405,11 +411,14 @@ impl PodmanEngine {
             let Ok(inspected) = self.client.inspect(&c.id).await else {
                 continue;
             };
-            if inspected
-                .mounts
-                .iter()
-                .any(|m| Path::new(&m.source) == home)
-            {
+            // The home itself or a folder inside it; a container holding a parent (toolbox mounts all of `~`) does
+            // not count.
+            if inspected.mounts.iter().any(|m| {
+                matches!(
+                    files::relation(&files::canonical(Path::new(&m.source)), &home),
+                    Some(files::Relation::Same | files::Relation::Inside)
+                )
+            }) {
                 return Err(format!(
                     "the home {} is already used by the running container {name}; stop it first",
                     home.display()
@@ -431,10 +440,7 @@ impl PodmanEngine {
     ) -> Result<PathBuf, String> {
         self.stop_filter(id);
         let (socket, pid_file) = self.filter_files(id);
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state.join("wayland.log"))
+        let log = files::open_append(&state.join("wayland.log"), files::PRIVATE_FILE)
             .map_err(|e| e.to_string())?;
         let mut cmd = std::process::Command::new(
             std::env::current_exe().map_err(|e| format!("cannot find cardea: {e}"))?,
@@ -456,7 +462,12 @@ impl PodmanEngine {
             .process_group(0)
             .spawn()
             .map_err(|e| format!("cannot start the Wayland filter: {e}"))?;
-        std::fs::write(&pid_file, child.id().to_string()).map_err(|e| e.to_string())?;
+        files::write_file(
+            &pid_file,
+            child.id().to_string().as_bytes(),
+            files::PRIVATE_FILE,
+        )
+        .map_err(|e| e.to_string())?;
         for _ in 0..100 {
             if socket.exists() {
                 // Reaped here while this daemon lives; by the session's manager after.
@@ -513,15 +524,10 @@ impl PodmanEngine {
         std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o622))
             .map_err(|e| e.to_string())?;
         let opener = state.join("xdg-open");
-        std::fs::write(&opener, cardea_core::links::OPENER)
-            .and_then(|()| {
-                std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))
-            })
+        // Run by the sandbox user, whoever it maps to.
+        files::write_file(&opener, cardea_core::links::OPENER.as_bytes(), 0o755)
             .map_err(|e| format!("cannot write {}: {e}", opener.display()))?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state.join("links.log"))
+        let log = files::open_append(&state.join("links.log"), files::PRIVATE_FILE)
             .map_err(|e| e.to_string())?;
         let mut child = std::process::Command::new(
             std::env::current_exe().map_err(|e| format!("cannot find cardea: {e}"))?,
@@ -537,7 +543,12 @@ impl PodmanEngine {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot start the link relay: {e}"))?;
-        std::fs::write(&pid_file, child.id().to_string()).map_err(|e| e.to_string())?;
+        files::write_file(
+            &pid_file,
+            child.id().to_string().as_bytes(),
+            files::PRIVATE_FILE,
+        )
+        .map_err(|e| e.to_string())?;
         std::thread::sleep(Duration::from_millis(50));
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
@@ -606,11 +617,12 @@ impl Engine for PodmanEngine {
             });
             // Read back by the daemon for the system source's commands in the running sandbox.
             let state = sb.folder.join("state");
-            std::fs::create_dir_all(&state)
+            files::create_dir(&state, files::PRIVATE_DIR)
                 .and_then(|()| {
-                    std::fs::write(
-                        state.join("package-manager"),
-                        manager.map_or("", packages::manager_name),
+                    files::write_file(
+                        &state.join("package-manager"),
+                        manager.map_or("", packages::manager_name).as_bytes(),
+                        files::PRIVATE_FILE,
                     )
                 })
                 .map_err(|e| format!("cannot write {}: {e}", state.display()))?;
@@ -647,17 +659,23 @@ impl Engine for PodmanEngine {
             self.netguard_image(&progress).await?;
             let home = (!c.home.disposable).then(|| sb.home.to_owned());
             if let Some(home) = &home {
-                std::fs::create_dir_all(home)
+                files::create_dir(home, files::PRIVATE_DIR)
                     .map_err(|e| format!("cannot create the home {}: {e}", home.display()))?;
                 self.home_in_use(&c.id, home).await?;
             }
             let state = sb.folder.join("state");
             let rules_dir = state.join("netguard");
-            std::fs::create_dir_all(&rules_dir).map_err(|e| e.to_string())?;
+            files::create_dir(&state, files::PRIVATE_DIR).map_err(|e| e.to_string())?;
+            // Inside the private `state/`: open to the sidecar and the sandbox user, whoever they map to.
+            files::create_dir(&rules_dir, 0o755).map_err(|e| e.to_string())?;
             let machine_id = state.join("machine-id");
             if !machine_id.exists() {
-                std::fs::write(&machine_id, format!("{}\n", random_hex()?))
-                    .map_err(|e| format!("cannot write {}: {e}", machine_id.display()))?;
+                files::write_file(
+                    &machine_id,
+                    format!("{}\n", random_hex()?).as_bytes(),
+                    files::PUBLIC_FILE,
+                )
+                .map_err(|e| format!("cannot write {}: {e}", machine_id.display()))?;
             }
             let (binds, warnings) = folders::resolve(c);
             for w in warnings {
@@ -686,6 +704,7 @@ impl Engine for PodmanEngine {
                 x11_host: extras.x11_host,
                 keyrings: extras.keyrings,
                 links: extras.links,
+                cpus: host_cpus(),
             };
             self.client.create_container(&spec::app(c, &host)).await?;
             progress.percent(40);
@@ -734,6 +753,15 @@ impl Engine for PodmanEngine {
             self.tear_down(id).await?;
             progress.percent(100);
             Ok(())
+        })
+    }
+
+    fn set_limits<'a>(&'a self, config: &'a Config) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let resources = spec::resources(config, host_cpus(), true);
+            self.client
+                .update_container(&spec::app_name(&config.id), &resources)
+                .await
         })
     }
 

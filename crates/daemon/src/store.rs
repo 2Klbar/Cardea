@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use cardea_core::load;
 use cardea_core::model::{Config, Kind, Settings};
+use cardea_engine::files::{self, PRIVATE_DIR, PRIVATE_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
@@ -25,16 +26,21 @@ pub struct Registered {
     pub folder: PathBuf,
 }
 
-/// Writes `text` to `path` through a temporary file and a rename, so a crash never leaves half a file.
+/// Writes `text` to `path`, yours alone (`0600`), whole or not at all; missing folders are made `0700` (R3, R4).
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        files::create_dir(dir, PRIVATE_DIR)?;
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(tmp, path)
+    files::write_file(path, text.as_bytes(), PRIVATE_FILE)
+}
+
+/// Cardea's own folders (configuration, data), made if missing and set to `0700`.
+pub fn private_folders(paths: &Paths) -> Result<(), String> {
+    for dir in [&paths.config, &paths.data] {
+        files::create_dir(dir, PRIVATE_DIR).map_err(|e| format!("{}: {e}", dir.display()))?;
+        files::tighten_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn to_json<T: Serialize>(t: &T) -> String {
@@ -91,6 +97,33 @@ pub fn load_user_profiles(paths: &Paths) -> (Vec<Config>, Vec<String>) {
     (profiles, errors)
 }
 
+/// A sandbox folder and its `state/` set to `0700`; refused when owned by another user. `home/` is tightened
+/// when it is yours: an isolated user's home belongs to its sub-UID and keeps its own mode.
+pub fn secure_folder(folder: &Path) -> Result<(), String> {
+    files::tighten_dir(folder)?;
+    let state = folder.join("state");
+    if state.exists() {
+        files::tighten_dir(&state)?;
+    }
+    let home = folder.join("home");
+    if fs::symlink_metadata(&home).is_ok_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.is_dir() && m.uid() == rustix::process::getuid().as_raw()
+    }) {
+        files::tighten_dir(&home)?;
+    }
+    Ok(())
+}
+
+/// Makes a new sandbox folder with its `home/` and `state/`, all `0700`.
+pub fn create_folder(folder: &Path) -> io::Result<()> {
+    for dir in [folder.join("home"), folder.join("state")] {
+        files::create_dir(&dir, PRIVATE_DIR)?;
+    }
+    // An empty folder chosen by hand may exist already, with any mode.
+    files::tighten_dir(folder).map_err(io::Error::other)
+}
+
 pub fn config_file(folder: &Path) -> PathBuf {
     folder.join("sandbox.json")
 }
@@ -106,7 +139,6 @@ pub fn save_config(folder: &Path, config: &Config) -> io::Result<()> {
 }
 
 pub fn save_settings(paths: &Paths, settings: &Settings) -> io::Result<()> {
-    fs::create_dir_all(&paths.config)?;
     write_atomic(&paths.settings(), &to_json(settings))
 }
 
@@ -115,7 +147,6 @@ pub fn user_profile_file(paths: &Paths, id: &str) -> PathBuf {
 }
 
 pub fn save_user_profile(paths: &Paths, profile: &Config) -> io::Result<()> {
-    fs::create_dir_all(paths.profiles())?;
     write_atomic(&user_profile_file(paths, &profile.id), &to_json(profile))
 }
 
@@ -139,8 +170,8 @@ pub fn append_log(paths: &Paths, id: &str, text: &str) -> String {
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     );
     let path = paths.log(id);
-    let result = fs::create_dir_all(path.parent().expect("log has a folder"))
-        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(&path))
+    let result = files::create_dir(path.parent().expect("log has a folder"), PRIVATE_DIR)
+        .and_then(|()| files::open_append(&path, PRIVATE_FILE))
         .and_then(|mut f| writeln!(f, "{line}"));
     if let Err(e) = result {
         eprintln!("cardea daemon: cannot write {}: {e}", path.display());

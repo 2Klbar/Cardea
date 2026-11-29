@@ -8,7 +8,7 @@ systemd user unit ([Installation](install.md)); if none answers, `cardea` starts
 | Command | What it does |
 |---|---|
 | `cardea list` | Every sandbox with its state, current task and number of warnings |
-| `cardea status <id>` | One sandbox: state, folder, trust level, home, shared folders, capabilities, firewall, apps, services, warnings |
+| `cardea status <id>` | One sandbox: state, folder, trust level, home, resource limits, shared folders, capabilities, firewall, apps, services, warnings |
 | `cardea create --profile <profile> --name <name> [--location <dir>]` | Create a sandbox from a profile; its id is made from the name (`My Box` → `my-box`); its folder goes in `<dir>` (default: the settings' location, `~/Sandboxes`) |
 | `cardea create --from-config <file>` | Create a sandbox from a complete `sandbox.json` |
 | `cardea start <id>` | Start it |

@@ -100,6 +100,21 @@ impl Client {
         Ok(created.id)
     }
 
+    /// Changes a running container's resource limits (`resources`: OCI `LinuxResources`).
+    pub async fn update_container(&self, name: &str, resources: &Value) -> Result<(), String> {
+        let body = ("application/json", resources.to_string().into_bytes());
+        collect(
+            self.send(
+                Method::POST,
+                &format!("/containers/{name}/update"),
+                Some(body),
+            )
+            .await?,
+        )
+        .await
+        .map(drop)
+    }
+
     pub async fn start_container(&self, name: &str) -> Result<(), String> {
         self.ok(Method::POST, &format!("/containers/{name}/start"))
             .await

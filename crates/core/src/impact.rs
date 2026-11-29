@@ -6,6 +6,8 @@ use crate::model::Config;
 pub enum Impact {
     /// Applies at once (names, icon, firewall, autostart, app list).
     None,
+    /// Only the resource limits changed: a running sandbox can take them without a restart.
+    Live,
     Restart,
     Rebuild,
 }
@@ -34,11 +36,20 @@ pub fn impact(old: &Config, new: &Config) -> Impact {
     if rebuild {
         return Impact::Rebuild;
     }
+    // The limits apart: they can change on a running sandbox.
+    let without_limits = |c: &Config| {
+        let mut s = c.security.clone();
+        s.set_limits(crate::model::Limits::default());
+        s
+    };
+    let (old_limits, new_limits) = (old.security.limits(), new.security.limits());
     let restart = old.identity != new.identity
         || old.home != new.home
         || old.folders != new.folders
         || old.protected_paths != new.protected_paths
-        || old.security != new.security
+        || without_limits(old) != without_limits(new)
+        // Podman's default process limit only comes back with a new container.
+        || (old_limits.pids.is_some() && new_limits.pids.is_none())
         || old.capabilities != new.capabilities
         || old.trust != new.trust
         // The link channel (relay, FIFO, opener) is set up at start; asking and allowed hosts apply at once.
@@ -46,6 +57,8 @@ pub fn impact(old: &Config, new: &Config) -> Impact {
         || old.setup != new.setup;
     if restart {
         Impact::Restart
+    } else if old_limits != new_limits {
+        Impact::Live
     } else {
         Impact::None
     }
@@ -69,6 +82,16 @@ mod tests {
         new.firewall.enabled = false;
         assert_eq!(impact(&old, &new), Impact::None);
         new.security.ram_limit_gb = Some(4);
+        new.security.cpu_limit_percent = Some(50);
+        new.security.pids_limit = Some(1024);
+        assert_eq!(impact(&old, &new), Impact::Live);
+        let mut off = new.clone();
+        off.security.ram_limit_gb = None;
+        off.security.cpu_limit_percent = None;
+        assert_eq!(impact(&new, &off), Impact::Live);
+        off.security.pids_limit = None;
+        assert_eq!(impact(&new, &off), Impact::Restart);
+        new.security.seccomp = false;
         assert_eq!(impact(&old, &new), Impact::Restart);
         new.base_image = "docker.io/library/debian:sid".into();
         assert_eq!(impact(&old, &new), Impact::Rebuild);

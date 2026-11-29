@@ -12,9 +12,9 @@ use iced::{Alignment, Font, Length};
 use super::all::gb;
 use super::kit::{El, bold, grow, heading, icon, rule, section, small, txt};
 use crate::app::{
-    ADV_DUP, ADV_EXPORT, ADV_LANGS, ADV_PROFILE, ADV_PROFILE_NAME, ADV_RAM, App, COLORS,
-    EXPORT_PATH, IMPORT_PATH, Message, Page, SET_LOCATION, SET_TERMINAL, Section, WIZ_BUILD,
-    WIZ_FIRST, WIZ_FOLDER, WIZ_IMAGE, WIZ_LOCATION, WIZ_NAME,
+    ADV_DUP, ADV_EXPORT, ADV_LANGS, ADV_PROFILE, ADV_PROFILE_NAME, App, COLORS, EXPORT_PATH,
+    IMPORT_PATH, Message, Page, SET_LOCATION, SET_TERMINAL, Section, WIZ_BUILD, WIZ_FIRST,
+    WIZ_FOLDER, WIZ_IMAGE, WIZ_LOCATION, WIZ_NAME,
 };
 use crate::style::{self, Kind, Tone};
 
@@ -797,10 +797,6 @@ impl App {
                         .align_y(Alignment::Center)
                         .into()
                     ),
-                    line(
-                        "RAM limit (GB, empty: none)",
-                        self.field(ADV_RAM, "none", Length::Fixed(90.0))
-                    ),
                 ]
                 .spacing(10)
             ),
@@ -824,7 +820,7 @@ impl App {
                         grow(),
                         self.btn(
                             "adv:save",
-                            "Save RAM limit and languages",
+                            "Save languages",
                             Kind::Primary,
                             (!busy).then_some(Message::AdvancedSave)
                         )

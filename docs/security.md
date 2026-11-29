@@ -7,7 +7,9 @@
 | A program reads or damages your personal files | It only sees its own home and the folders you share; sensitive paths inside shared folders (`.git/hooks`, `.git/config`, `.vscode`, `.envrc`…) are mounted read-only |
 | A program reaches services of your computer or devices of your network | Per-sandbox firewall, on by default: no access to your computer nor to your local network, not even the gateway ([Network firewall](network.md)) |
 | A program gains privileges | Rootless Podman, all capabilities dropped except a minimal set, `no-new-privileges`, seccomp filter on by default |
-| A program in one sandbox reaches another sandbox's data | Each sandbox has its own home; a home can belong to one sandbox only |
+| A program in one sandbox reaches another sandbox's data | Each sandbox has its own home; a home can belong to one sandbox only, and no home or shared folder may be, contain or be inside another sandbox's home, even through a symbolic link |
+| A runaway or hostile program takes the whole computer | Untrusted sandboxes are limited to 4 GB of RAM, half of the CPU and 1024 processes by default; every sandbox can have its own limits ([Resource limits](#resource-limits)) |
+| Another user of your computer reads or changes a sandbox | Sandbox folders and Cardea's own folders are yours alone (`0700`), its files too (`0600`), whatever your umask; files are written whole, never through a link; sandboxes are never placed in a folder other users can change |
 | A program controls Cardea or Podman | Neither Cardea's control socket nor Podman's socket is ever visible in a sandbox |
 | A shared profile does something hidden | Profiles are declarative data, validated, never executed on your computer; risky items are highlighted before import and scripts are shown in full |
 | A firewall failure leaves the network open | The sandbox does not start unless its rules are applied |
@@ -27,6 +29,33 @@
 - **Opened links**: a link you open, or one of an allowed host, can carry data from the sandbox to that site in
   its address; your browser opens it with your own network address and session.
 
+## Resource limits
+
+| Limit | Untrusted default | Work default | Range |
+|---|---|---|---|
+| RAM | 4 GB | none | 1 to 1024 GB |
+| CPU | 50 % of the computer (all cores together) | none | 1 to 100 % |
+| Processes and threads at once | 1024 | Podman's default | 64 or more |
+
+Choosing a trust level sets its limits; each stays editable per sandbox, on the Security page of the manager or in
+`sandbox.json` (`security.ram_limit_gb`, `security.cpu_limit_percent`, `security.pids_limit`). A running sandbox
+takes new limits at once when it can; otherwise, and to take the process limit off, at its next start. Above its
+RAM limit, the system takes memory back from the sandbox, then stops processes inside it.
+
+## Private files
+
+| Path | Mode |
+|---|---|
+| Sandbox folder, its `home/` and `state/` | `0700` |
+| `sandbox.json`, `~/.config/cardea/settings.json`, profiles, `~/.local/share/cardea/registry.json`, logs | `0600` |
+| `~/.config/cardea`, `~/.local/share/cardea` | `0700` |
+| Menu entries and icons | `0644`, like other menu entries |
+
+A sandbox folder opened up by hand is set back to `0700` when Cardea starts and before each start of the sandbox;
+a sandbox folder owned by another user is refused. A folder for new sandboxes is refused when it, or a folder
+above it, belongs to another user or can be changed by other users (a shared folder with the sticky bit, like
+`/tmp`, is accepted).
+
 ## Risky settings
 
 These settings ask for an explicit confirmation that names the consequence, and stay flagged with a warning:
@@ -34,7 +63,7 @@ These settings ask for an explicit confirmation that names the consequence, and 
 - firewall off, or the Host or LAN zone in blocklist mode;
 - KVM, seccomp off;
 - X11 through your desktop's X server;
-- for an Untrusted sandbox: any setting loosened from its preset.
+- for an Untrusted sandbox: any setting loosened from its preset, including no RAM or CPU limit.
 
 ## Reporting a vulnerability
 

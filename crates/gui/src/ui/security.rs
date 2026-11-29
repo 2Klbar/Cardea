@@ -8,7 +8,7 @@ use iced::widget::{column, container, row};
 use iced::{Alignment, Length};
 
 use super::kit::{El, bold, grow, heading, rule, section, small};
-use crate::app::{App, Message, Page, Section};
+use crate::app::{App, Message, Page, SEC_CPU, SEC_PIDS, SEC_RAM, Section};
 use crate::style::{self, Kind, Tone};
 
 impl App {
@@ -44,7 +44,8 @@ impl App {
             }
             Trust::Untrusted => {
                 "Untrusted: an isolated user ID, a fresh home at each start, blocked connections dropped \
-                                 silently, no keyring. Loosening one of these asks for confirmation."
+                                 silently, no keyring, limited RAM, CPU and processes. Loosening one of these asks \
+                                 for confirmation."
             }
         };
         let preset = self.card(
@@ -123,6 +124,45 @@ impl App {
                         Some(Message::Go(Page::Sandbox(s.id.clone(), Section::Network))),
                     ),
                 ),
+            ]
+            .spacing(10),
+        );
+
+        let limit = |key: &'static str, label: &'a str, note: &'a str| {
+            line(
+                label,
+                self.field(key, "none", Length::Fixed(90.0)),
+                small(note).color(self.t.mu).into(),
+            )
+        };
+        let resources = self.card(
+            column![
+                heading("Resources", style::H2),
+                small(
+                    "The most this sandbox may take from your computer. Empty: no limit. Untrusted starts with 4 GB, \
+                     50 % and 1024."
+                )
+                .color(self.t.mu),
+                limit(SEC_RAM, "RAM (GB)", "Above it, the system takes memory back, then stops processes."),
+                limit(SEC_CPU, "CPU (% of the computer)", "All cores together: 50 is half of the computer."),
+                limit(
+                    SEC_PIDS,
+                    "Processes",
+                    "Processes and threads at once (64 or more); empty: Podman's default."
+                ),
+                row![
+                    small("A running sandbox takes new limits at once when it can, else at its next start.")
+                        .color(self.t.mu),
+                    grow(),
+                    self.btn(
+                        "sec:resources:save",
+                        "Save limits",
+                        Kind::Primary,
+                        (!busy).then_some(Message::ResourcesSave)
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
             .spacing(10),
         );
@@ -248,6 +288,7 @@ impl App {
         column![
             section(self, "Security & capabilities"),
             preset,
+            resources,
             capabilities
         ]
         .spacing(12)

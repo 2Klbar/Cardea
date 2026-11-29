@@ -6,7 +6,10 @@
 #
 #   --quick   skip the steps that rebuild an image (packages, services, keyring, GPU, X11, apt repository)
 #   --claude  also build a full Claude sandbox and check its tools (long: 15-30 min, large download)
-#   --keep    keep the test sandboxes at the end (to look at them)
+#   --keep    keep what the run made at the end (sandboxes, profiles, probe container), to look at it
+#
+# Every name the run creates ends with a random run id (selftest-a-1f2e3d…), and cleanup deletes only what this
+# run made: your own sandboxes, profiles and containers are never touched, whatever their names.
 #
 # Needs: cardea installed (log out and back in once after installing), podman, python3, bash, coreutils,
 # iproute2, util-linux (`script`). Uses `podman` directly only to inject failures (kill the sidecar, stop a
@@ -26,20 +29,28 @@ while [ $# -gt 0 ]; do
         --quick) QUICK=1 ;;
         --claude) CLAUDE=1 ;;
         --keep) KEEP=1 ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 
 CARDEA=${CARDEA:-cardea}
-A=selftest-a        # Work sandbox: most checks
-B=selftest-b        # Untrusted sandbox
-C=selftest-claude   # --claude
-D=selftest-d        # from a saved profile, deleted with --keep-home
-A2=selftest-a-2     # name collision
+# Run id: in every name this run creates, so it never meets something it did not make.
+RUN=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+A=selftest-a-$RUN          # Work sandbox: most checks
+B=selftest-b-$RUN          # Untrusted sandbox
+C=selftest-claude-$RUN     # --claude
+D=selftest-d-$RUN          # from a saved profile, deleted with --keep-home
+A2=$A-2                    # name collision
 IDS="$A $B $C $D $A2"
-PROFILES="selftest-prof selftest-import"
+PROF=selftest-prof-$RUN    # saved from a sandbox
+IMPORT=selftest-import-$RUN
+CPROF=selftest-claude-$RUN # the Claude profile, imported under this id (never over your own `claude`)
+PROFILES="$PROF $IMPORT $CPROF"
+PROBE_CT=selftest-home-user-$RUN # a plain Podman container holding a home
+# What this run made, as `sandbox:ID`, `profile:ID` or `container:NAME`: the only things cleanup deletes.
+CREATED=""
 WORK=$(mktemp -d /tmp/cardea-selftest.XXXXXX)
 RAW=$WORK/raw
 mkdir -p "$RAW"
@@ -160,6 +171,15 @@ else:
 EOF
 ctl() { run 60 python3 "$CTL_PY" "$@"; }
 
+# made KIND NAME: records something this run created (only after the command that made it succeeded, or once
+# it exists under a name with this run's id that the pre-check found free). forget KIND NAME: the run deleted it.
+made() { case " $CREATED " in *" $1:$2 "*) ;; *) CREATED="$CREATED $1:$2" ;; esac; }
+forget() { CREATED=$(printf '%s\n' $CREATED | grep -vx -- "$1:$2" | tr '\n' ' '); }
+is_made() { case " $CREATED " in *" $1:$2 "*) return 0 ;; esac; return 1; }
+profile_exists() { "$CARDEA" profile show "$1" >/dev/null 2>&1; }
+# A sandbox create may fail after registering the sandbox: whatever exists under the name is this run's.
+track() { exists "$1" && made sandbox "$1"; return 0; }
+
 state_of() { "$CARDEA" status "$1" 2>/dev/null | head -n 1 | sed 's/.* — //'; }
 exists() { "$CARDEA" status "$1" >/dev/null 2>&1; }
 
@@ -217,17 +237,23 @@ restart() { run 600 "$CARDEA" restart "$1"; wait_state "$1" 'running*' 10; }
 
 cleanup() {
     [ -n "$LISTENER" ] && kill "$LISTENER" 2>/dev/null
-    podman rm -f selftest-home-user >/dev/null 2>&1
-    if [ $KEEP -eq 0 ]; then
-        for id in $IDS; do
-            if exists "$id"; then
-                "$CARDEA" stop "$id" >/dev/null 2>&1
-                "$CARDEA" delete "$id" -y >/dev/null 2>&1
-            fi
-        done
-        for p in $PROFILES; do "$CARDEA" profile delete "$p" >/dev/null 2>&1; done
-        rm -rf "$WORK"
-    fi
+    [ $KEEP -eq 0 ] || return 0
+    local item
+    for item in $CREATED; do
+        case $item in
+            sandbox:*)
+                "$CARDEA" stop "${item#*:}" >/dev/null 2>&1
+                "$CARDEA" delete "${item#*:}" -y >/dev/null 2>&1
+                ;;
+        esac
+    done
+    for item in $CREATED; do
+        case $item in
+            profile:*) "$CARDEA" profile delete "${item#*:}" >/dev/null 2>&1 ;;
+            container:*) podman rm -f "${item#*:}" >/dev/null 2>&1 ;;
+        esac
+    done
+    rm -rf "$WORK"
 }
 
 # write_report [final]: writes the report so far. Called after each check, so a run that crashes or is stopped
@@ -287,7 +313,7 @@ finish() {
     [ "$DONE" -eq 1 ] || say "The run stopped during step \"$STEP\"; the report holds every check made until then."
     say "Report: $REPORT ($PASS passed, $FAIL failed, $SKIP skipped). Your home path is shown as ~; local IP addresses"
     say "are kept (they matter for the firewall checks)."
-    [ $KEEP -eq 1 ] && say "Kept: the selftest-* sandboxes (delete them with: cardea delete <id> -y)"
+    [ $KEEP -eq 1 ] && [ -n "$CREATED" ] && say "Kept (run $RUN):$CREATED"
     return 0
 }
 trap finish EXIT
@@ -299,7 +325,7 @@ trap 'exit 130' INT TERM HUP
 step "0. Installation and environment"
 {
     echo "date: $(date -Is)"
-    echo "selftest options: quick=$QUICK claude=$CLAUDE keep=$KEEP"
+    echo "selftest options: quick=$QUICK claude=$CLAUDE keep=$KEEP run=$RUN"
     grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
     echo "kernel: $(uname -r)"
     echo "session: XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-} WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-} DISPLAY=${DISPLAY:-}"
@@ -333,13 +359,17 @@ if command -v desktop-file-validate >/dev/null && [ -f /usr/share/applications/c
     expect $RC "the menu entry is a valid .desktop file"
 fi
 
-for id in $IDS; do
-    if exists "$id"; then
-        say "A test sandbox $id already exists: delete it first (cardea delete $id -y)."
-        ko "a previous test sandbox $id still exists; stopping"
-        exit 1
-    fi
-done
+# The run id makes a clash unlikely; still, nothing with one of this run's names may exist before it starts.
+TAKEN=""
+for id in $IDS; do exists "$id" && TAKEN="$TAKEN sandbox $id,"; done
+for p in $PROFILES; do profile_exists "$p" && TAKEN="$TAKEN profile $p,"; done
+podman container exists "$PROBE_CT" 2>/dev/null && TAKEN="$TAKEN container $PROBE_CT,"
+if [ -n "$TAKEN" ]; then
+    say "Already taken:${TAKEN%,}. Run the self-test again (it picks a new run id)."
+    ko "a name of this run is already taken:${TAKEN%,}; stopping"
+    exit 1
+fi
+ok "none of this run's names (run id $RUN) exists yet"
 trap 'finish; cleanup' EXIT
 
 HOST_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
@@ -381,15 +411,21 @@ run 10 "$CARDEA" profile show empty
 if has 'base_image'; then ok "profile show empty"; else ko "profile show empty"; fi
 run 10 "$CARDEA" profile export empty "$WORK/empty-profile.json"
 expect $RC "profile export"
-python3 -c "import json,sys; p=json.load(open(sys.argv[1])); p['id']='selftest-import'; p['name']='Selftest import'; json.dump(p, open(sys.argv[2],'w'))" "$WORK/empty-profile.json" "$WORK/import.json"
+python3 -c "import json,sys; p=json.load(open(sys.argv[1])); p['id']=sys.argv[3]; p['name']='Selftest import'; json.dump(p, open(sys.argv[2],'w'))" "$WORK/empty-profile.json" "$WORK/import.json" "$IMPORT"
 run 30 "$CARDEA" profile import "$WORK/import.json" -y
+[ $RC -eq 0 ] && made profile "$IMPORT"
 run 10 "$CARDEA" profile list
-if has selftest-import; then ok "profile import under a new id"; else ko "imported profile not listed" ; fi
+if has "$IMPORT"; then ok "profile import under a new id"; else ko "imported profile not listed" ; fi
 python3 -c "import json,sys; p=json.load(open(sys.argv[1])); p['folders']=[{'host':'/tmp','mount':'/work/t','mode':'rw'}]; json.dump(p, open(sys.argv[2],'w'))" "$WORK/import.json" "$WORK/import-bad.json"
 run 30 "$CARDEA" profile import "$WORK/import-bad.json" --replace -y
 if [ $RC -ne 0 ] && has folders; then ok "a profile with a host folder is refused (R10)"; else ko "a profile with a host folder was accepted"; fi
-run 10 "$CARDEA" profile delete selftest-import
-expect $RC "profile delete"
+if is_made profile "$IMPORT"; then
+    run 10 "$CARDEA" profile delete "$IMPORT"
+    expect $RC "profile delete"
+    [ $RC -eq 0 ] && forget profile "$IMPORT"
+else
+    skip "profile delete: the import failed"
+fi
 run 10 "$CARDEA" profile delete empty
 if [ $RC -ne 0 ]; then ok "a built-in profile cannot be deleted"; else ko "a built-in profile was deleted"; fi
 ctl call settings '{}'
@@ -414,6 +450,7 @@ if [ -f "$AUTO" ]; then ok "tray-autostart on writes the entry"; else ko "tray-a
 step "2. Build and start (Empty profile)"
 s=$(date +%s)
 run 1800 "$CARDEA" create --profile empty --name "$A"
+track "$A"
 if [ $RC -eq 0 ] && wait_state $A stopped 5; then
     ok "build of $A in $(($(date +%s) - s)) s"
 else
@@ -494,12 +531,26 @@ else
     # --- 4. Home ---------------------------------------------------------------------------------------------
 
     step "4. Home"
-    in_box $A sh -c 'echo kept > ~/selftest-file'
-    restart $A
-    in_box $A cat /home/sandbox/selftest-file
-    if grep -qx kept "$OUT"; then ok "persistent home keeps a file across a restart"; else ko "the file was lost across a restart"; fi
     FOLDER=$("$CARDEA" status $A | sed -n 's/^  Folder *//p')
     FOLDER=${FOLDER/#\~/$HOME}
+    # Private files (R3): the sandbox folder and what Cardea saves are yours alone, whatever your umask.
+    DATA=${XDG_DATA_HOME:-$HOME/.local/share}/cardea
+    run 10 stat -c '%a %n' "$FOLDER" "$FOLDER/home" "$FOLDER/state" "$FOLDER/sandbox.json" "$DATA" "$DATA/registry.json"
+    if [ "$(tail -n +2 "$OUT" | awk '{ printf "%s ", $1 }')" = "700 700 700 600 700 600 " ]; then
+        ok "private files: sandbox folder, home and state 700, sandbox.json 600, Cardea's data folder 700, registry 600"
+    else
+        ko "files readable by other users (expected 700 700 700 600 700 600)"
+    fi
+    run 10 find "$FOLDER" "$DATA" -maxdepth 1 -name '*.tmp'
+    if [ "$(tail -n +2 "$OUT" | wc -l)" -eq 0 ]; then ok "no temporary file left next to saved files"; else ko "temporary files left behind"; fi
+    # A sandbox folder opened up by hand is made private again before the next start.
+    chmod 755 "$FOLDER"
+    in_box $A sh -c 'echo kept > ~/selftest-file'
+    restart $A
+    run 10 stat -c '%a' "$FOLDER"
+    if has '^700$'; then ok "a sandbox folder opened up by hand is tightened back to 700 at start"; else ko "the sandbox folder stayed open after a start"; fi
+    in_box $A cat /home/sandbox/selftest-file
+    if grep -qx kept "$OUT"; then ok "persistent home keeps a file across a restart"; else ko "the file was lost across a restart"; fi
     if [ -f "$FOLDER/home/selftest-file" ] && [ "$(stat -c %u "$FOLDER/home/selftest-file")" = "$UIDN" ]; then
         ok "the file is on the host in the sandbox folder, owned by you"
     else
@@ -699,17 +750,35 @@ else
     if wait_state $A "running*" 5; then ok "start after an error works"; else ko "start after an error failed: $(state_of $A)"; fi
     run 30 "$CARDEA" start $A
     if [ $RC -ne 0 ]; then ok "start of a running sandbox is refused" ; else ko "start of a running sandbox accepted"; fi
-    podman run --rm -d --name selftest-home-user -v "$FOLDER/home:/x:ro" docker.io/library/debian:trixie-slim sleep 300 >/dev/null 2>&1
+    podman run --rm -d --name "$PROBE_CT" -v "$FOLDER/home:/x:ro" docker.io/library/debian:trixie-slim sleep 300 >/dev/null 2>&1 &&
+        made container "$PROBE_CT"
     run 300 "$CARDEA" restart $A
     if has 'already used' || logs_of $A | grep -q 'already used'; then ok "another container on the same home blocks the start (R13)"; else ko "start not refused while another container uses the home"; fi
-    podman rm -f selftest-home-user >/dev/null 2>&1
+    is_made container "$PROBE_CT" && podman rm -f "$PROBE_CT" >/dev/null 2>&1 && forget container "$PROBE_CT"
     run 120 "$CARDEA" stop $A
     run 600 "$CARDEA" start $A
     cat >"$WORK/d-home.json" <<EOF
 { "schema": 1, "id": "$D", "name": "$D", "base_image": "docker.io/library/debian:trixie-slim", "home": { "path": "$FOLDER/home" } }
 EOF
     run 60 "$CARDEA" create --from-config "$WORK/d-home.json"
+    track "$D"
     if [ $RC -ne 0 ] && has 'already used\|home'; then ok "a second sandbox on the same home is refused at creation (R13)"; else ko "a second sandbox on the same home was created"; fi
+    # The same home under another name, a home inside it, a shared folder inside it: all refused (R13).
+    ln -s "$FOLDER/home" "$WORK/alias-home"
+    for case in "alias|\"home\": { \"path\": \"$WORK/alias-home\" }|is the home" \
+                "nested|\"home\": { \"path\": \"$FOLDER/home/nested\" }|is inside" \
+                "shared|\"folders\": [ { \"host\": \"$FOLDER/home/project\", \"mount\": \"/work/p\", \"mode\": \"rw\" } ]|shared folder"; do
+        name=${case%%|*}; rest=${case#*|}; field=${rest%|*}; words=${rest##*|}
+        printf '{ "schema": 1, "id": "%s", "name": "%s", "base_image": "docker.io/library/debian:trixie-slim", %s }\n' "$D" "$D" "$field" >"$WORK/d-$name.json"
+        run 60 "$CARDEA" create --from-config "$WORK/d-$name.json"
+        track "$D"
+        if [ $RC -ne 0 ] && has "$words" && has "\"$A\"" && has "\"$D\""; then
+            ok "R13: $name of $A's home refused, both sandboxes named"
+        else
+            ko "R13: $name of $A's home not refused clearly"
+        fi
+        if is_made sandbox "$D"; then run 60 "$CARDEA" delete "$D" -y; [ $RC -eq 0 ] && forget sandbox "$D"; fi
+    done
 
     # --- 9. Daemon restart, start at login --------------------------------------------------------------------
 
@@ -937,6 +1006,7 @@ cat >"$WORK/b.json" <<EOF
 { "schema": 1, "id": "$B", "name": "$B", "base_image": "docker.io/library/debian:trixie-slim", "trust": "untrusted" }
 EOF
 run 1800 "$CARDEA" create --from-config "$WORK/b.json"
+track "$B"
 if [ $RC -ne 0 ]; then
     ko "build of the Untrusted sandbox failed"
 else
@@ -963,6 +1033,30 @@ else
         if has absent; then ok "disposable home: wiped at restart"; else ko "the home kept a file across a restart"; fi
         probe $B 10.255.255.1 80
         if [ $PROBE = timeout ]; then ok "Untrusted preset drops blocked traffic (timeout)"; else ko "expected drop (timeout), got $PROBE"; fi
+        # Resource limits (R6): the Untrusted preset, then a live change without a restart.
+        run 10 "$CARDEA" status $B
+        if has 'RAM 4 GB, CPU 50 %, 1024 processes'; then ok "Untrusted preset: RAM 4 GB, CPU 50 %, 1024 processes"; else ko "Untrusted limits not as preset"; fi
+        NCPU=$(nproc)
+        in_box $B sh -c 'for f in memory.max cpu.max pids.max; do printf "%s=" $f; cat /sys/fs/cgroup/$f; done'
+        if has '^memory.max=4294967296$' && has "^cpu.max=$((50 * NCPU * 1000)) 100000\$" && has '^pids.max=1024$'; then
+            ok "Untrusted limits applied: 4 GB, $((50 * NCPU / 100)) of $NCPU cores, 1024 processes"
+        else
+            ko "Untrusted limits not seen in the sandbox's cgroup"
+        fi
+        edit_config $B "c['security']['ram_limit_gb'] = 2; c['security']['cpu_limit_percent'] = 25; c['security']['pids_limit'] = 512"
+        if has 'applies now'; then ok "new limits on a running sandbox: applied without a restart"; else ko "new limits on a running sandbox need a restart (see its log for why)"; fi
+        in_box $B sh -c 'for f in memory.max cpu.max pids.max; do printf "%s=" $f; cat /sys/fs/cgroup/$f; done'
+        if has '^memory.max=2147483648$' && has "^cpu.max=$((25 * NCPU * 1000)) 100000\$" && has '^pids.max=512$'; then
+            ok "live change seen inside: 2 GB, 25 %, 512 processes"
+        else
+            ko "live change not seen in the sandbox's cgroup"
+        fi
+        edit_config $B "c['security']['ram_limit_gb'] = None"
+        in_box $B cat /sys/fs/cgroup/memory.max
+        if has '^max$'; then ok "RAM limit taken off live"; else ko "RAM limit still set after taking it off"; fi
+        run 10 "$CARDEA" status $B
+        if hasi 'without a RAM or CPU limit'; then ok "an Untrusted sandbox without a RAM limit is a warning"; else ko "no warning for an unlimited Untrusted sandbox"; fi
+        edit_config $B "c['security']['ram_limit_gb'] = 4; c['security']['cpu_limit_percent'] = 50; c['security']['pids_limit'] = 1024"
         edit_config $B "c['setup']['first_start'] = 'echo failing; exit 7'; c['setup']['on_failure'] = 'stop'"
         restart $B
         if wait_state $B 'error*' 30; then ok "first start failing with on_failure: stop → Error"; else ko "on_failure stop: $B is $(state_of $B)"; fi
@@ -988,20 +1082,35 @@ fi
 step "15. Creation, profiles and deletion"
 if [ -z "${A_FAILED:-}" ]; then
     run 1800 "$CARDEA" create --profile empty --name "$A"
+    track "$A2"
     if has "($A2)"; then ok "a taken name gets the next free id ($A2)"; else ko "no free id for a taken name"; fi
-    run 30 "$CARDEA" delete $A2 -y
-    run 30 "$CARDEA" profile save $A selftest-prof --name "Selftest profile"
+    if is_made sandbox "$A2"; then
+        run 30 "$CARDEA" delete $A2 -y
+        [ $RC -eq 0 ] && forget sandbox "$A2"
+    fi
+    run 30 "$CARDEA" profile save $A "$PROF" --name "Selftest profile"
     expect $RC "save a sandbox as a profile"
-    run 10 "$CARDEA" profile show selftest-prof
+    [ $RC -eq 0 ] && made profile "$PROF"
+    run 10 "$CARDEA" profile show "$PROF"
     if has '/work/share'; then ko "the saved profile kept a host folder"; else ok "the saved profile has no host folder (R10)"; fi
-    run 1800 "$CARDEA" create --profile selftest-prof --name "$D"
+    run 1800 "$CARDEA" create --profile "$PROF" --name "$D"
     expect $RC "create a sandbox from the saved profile"
-    DFOLDER=$("$CARDEA" status $D 2>/dev/null | sed -n 's/^  Folder *//p')
-    DFOLDER=${DFOLDER/#\~/$HOME}
-    run 60 "$CARDEA" delete $D --keep-home -y
-    if [ $RC -eq 0 ] && ! exists $D && [ -f "$DFOLDER/sandbox.json" ]; then ok "delete --keep-home keeps the folder"; else ko "delete --keep-home did not keep $DFOLDER"; fi
-    rm -rf "$DFOLDER"
-    run 30 "$CARDEA" profile delete selftest-prof
+    track "$D"
+    if is_made sandbox "$D"; then
+        DFOLDER=$("$CARDEA" status $D 2>/dev/null | sed -n 's/^  Folder *//p')
+        DFOLDER=${DFOLDER/#\~/$HOME}
+        run 60 "$CARDEA" delete $D --keep-home -y
+        if [ $RC -eq 0 ] && ! exists $D && [ -f "$DFOLDER/sandbox.json" ]; then ok "delete --keep-home keeps the folder"; else ko "delete --keep-home did not keep $DFOLDER"; fi
+        if ! exists $D; then
+            forget sandbox "$D"
+            # The kept folder is this run's: its sandbox.json names this run's id.
+            case $DFOLDER in */"$D") grep -q "\"$D\"" "$DFOLDER/sandbox.json" 2>/dev/null && rm -rf "$DFOLDER" ;; esac
+        fi
+    fi
+    if is_made profile "$PROF"; then
+        run 30 "$CARDEA" profile delete "$PROF"
+        [ $RC -eq 0 ] && forget profile "$PROF"
+    fi
 else
     skip "skipped: $A does not run"
 fi
@@ -1020,10 +1129,14 @@ else
     if [ -z "$P" ]; then
         ko "no claude.json found (next to this script, in ../profiles, profiles/ or /usr/share/cardea/profiles)"
     else
-    run 30 "$CARDEA" profile import "$P" --replace -y
-    expect $RC "import the Claude profile ($P)"
+    # Under this run's own id, never over a `claude` profile you may have.
+    python3 -c "import json,sys; p=json.load(open(sys.argv[1])); p['id']=sys.argv[3]; p['name']='Selftest Claude'; json.dump(p, open(sys.argv[2],'w'))" "$P" "$WORK/claude.json" "$CPROF"
+    run 30 "$CARDEA" profile import "$WORK/claude.json" -y
+    expect $RC "import the Claude profile ($P) as $CPROF"
+    [ $RC -eq 0 ] && made profile "$CPROF"
     s=$(date +%s)
-    run 3600 "$CARDEA" create --profile claude --name "$C"
+    run 3600 "$CARDEA" create --profile "$CPROF" --name "$C"
+    track "$C"
     if [ $RC -eq 0 ]; then ok "Claude image built in $(($(date +%s) - s)) s"; else ko "Claude build failed"; fi
     run 3600 "$CARDEA" start $C
     if wait_state $C running 5; then

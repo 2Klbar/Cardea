@@ -357,6 +357,10 @@ pub enum Event {
         memory: u64,
         /// Bytes; `None` when there is no limit.
         memory_limit: Option<u64>,
+        /// The CPU limit in the unit of `cpu` (percent of one core: 40 % of an 8-core computer is 320); `None`
+        /// when there is no limit.
+        #[serde(default)]
+        cpu_limit: Option<f32>,
     },
 }
 

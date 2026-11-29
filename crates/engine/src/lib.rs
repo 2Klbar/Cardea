@@ -4,6 +4,7 @@
 //! - [`podman_engine::PodmanEngine`]: real sandboxes, on rootless Podman.
 //! - [`podman::Client`]: the libpod REST client it is built on.
 
+pub mod files;
 pub mod folders;
 pub mod net;
 pub mod podman;
@@ -20,6 +21,12 @@ use cardea_core::model::Config;
 use cardea_core::services::Instance;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The cores this computer gives the daemon (all of them, unless its unit restricts it): what CPU limits, in
+/// percent of the whole computer, are measured against.
+pub fn host_cpus() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+}
 
 /// What an engine reports while it works.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,6 +198,13 @@ pub trait Engine: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         let _ = (config, service, folder, start);
         Box::pin(async { Err(UNSUPPORTED.to_owned()) })
+    }
+    /// Gives a running sandbox its configuration's resource limits (RAM, CPU, processes) without a restart.
+    fn set_limits<'a>(&'a self, config: &'a Config) -> BoxFuture<'a, Result<(), String>> {
+        let _ = config;
+        Box::pin(async {
+            Err("this engine cannot change the limits of a running sandbox".to_owned())
+        })
     }
     /// Runs a command in a running sandbox, as the sandbox user or as root, and collects its output (stdout and
     /// stderr together): (exit code, output).

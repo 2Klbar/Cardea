@@ -1,6 +1,6 @@
 //! Trust presets: choosing a trust level sets a group of settings, each of which stays editable.
 
-use crate::model::{Blocked, Clipboard, Config, KeyringMode, Trust};
+use crate::model::{Blocked, Clipboard, Config, KeyringMode, Limits, Trust};
 
 /// The settings a trust level sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub struct Preset {
     pub blocked: Blocked,
     pub keyring: KeyringMode,
     pub clipboard: Clipboard,
+    pub limits: Limits,
 }
 
 impl Trust {
@@ -21,6 +22,7 @@ impl Trust {
                 blocked: Blocked::Reject,
                 keyring: KeyringMode::Auto,
                 clipboard: Clipboard::Shared,
+                limits: Limits::default(),
             },
             Trust::Untrusted => Preset {
                 isolated_uid: true,
@@ -28,6 +30,12 @@ impl Trust {
                 blocked: Blocked::Drop,
                 keyring: KeyringMode::Off,
                 clipboard: Clipboard::Off,
+                // Decided values: a runaway or hostile program cannot take the whole computer.
+                limits: Limits {
+                    ram_gb: Some(4),
+                    cpu_percent: Some(50),
+                    pids: Some(1024),
+                },
             },
         }
     }
@@ -43,6 +51,7 @@ impl Config {
         self.firewall.blocked = p.blocked;
         self.capabilities.keyring.mode = p.keyring;
         self.capabilities.clipboard = p.clipboard;
+        self.security.set_limits(p.limits);
     }
 }
 
@@ -59,6 +68,13 @@ mod tests {
         assert_eq!(c.firewall.blocked, Blocked::Drop);
         assert_eq!(c.capabilities.keyring.mode, KeyringMode::Off);
         assert_eq!(c.capabilities.clipboard, Clipboard::Off);
+        assert_eq!(c.security.ram_limit_gb, Some(4));
+        assert_eq!(c.security.cpu_limit_percent, Some(50));
+        assert_eq!(c.security.pids_limit, Some(1024));
+        assert_eq!(
+            Config::defaults(Trust::Work).security.limits(),
+            Limits::default()
+        );
         // Risky settings are off in both presets.
         assert!(!c.capabilities.kvm && c.security.seccomp && c.firewall.enabled);
         assert_ne!(c.capabilities.x11, X11::Host);

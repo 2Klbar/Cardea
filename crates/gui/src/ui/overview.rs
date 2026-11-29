@@ -199,7 +199,10 @@ impl App {
             (State::Running, None) => match q.and_then(|q| q.back().map(|l| (q, *l))) {
                 None => col = col.push(small("Measuring…").color(t.mu)),
                 Some((q, last)) => {
-                    let cpu_max = q.iter().map(|x| x.cpu).fold(10.0, f32::max);
+                    // Up to the limit when there is one (like RAM), else the peak of the minute.
+                    let cpu_max = last
+                        .cpu_limit
+                        .unwrap_or_else(|| q.iter().map(|x| x.cpu).fold(10.0, f32::max));
                     let mem_top = last
                         .limit
                         .unwrap_or_else(|| q.iter().map(|x| x.memory).max().unwrap_or(1) * 2);
@@ -231,8 +234,13 @@ impl App {
                         .push(Canvas::new(chart).width(Length::Fill).height(110))
                         .push(
                             row![
-                                small(format!("━ CPU {:.0} % (max {:.0} %)", last.cpu, cpu_max))
-                                    .color(t.ac),
+                                small(cpu_text(
+                                    &last,
+                                    self.configs
+                                        .get(&s.id)
+                                        .and_then(|c| c.security.cpu_limit_percent)
+                                ))
+                                .color(t.ac),
                                 small(ram).color(t.warn),
                                 small("· last minute").color(t.mu),
                             ]
@@ -269,6 +277,19 @@ impl App {
     }
 }
 
+/// "━ CPU 85 %", in percent of one core like `top`; with a limit, also the limit in that unit and as set (percent
+/// of the whole computer).
+fn cpu_text(last: &crate::app::Sample, percent: Option<u8>) -> String {
+    match (last.cpu_limit, percent) {
+        (Some(l), Some(p)) => format!(
+            "━ CPU {:.0} % (limit {l:.0} %: {p} % of the computer)",
+            last.cpu
+        ),
+        (Some(l), None) => format!("━ CPU {:.0} % (limit {l:.0} %)", last.cpu),
+        (None, _) => format!("━ CPU {:.0} %", last.cpu),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -278,5 +299,21 @@ mod tests {
             ("14:52", "Step 1/3 · firewall rules")
         );
         assert_eq!(super::split_line("short"), ("", "short"));
+    }
+
+    #[test]
+    fn cpu_label_shows_the_limit() {
+        let mut s = crate::app::Sample {
+            cpu: 85.0,
+            memory: 0,
+            limit: None,
+            cpu_limit: None,
+        };
+        assert_eq!(super::cpu_text(&s, None), "━ CPU 85 %");
+        s.cpu_limit = Some(640.0);
+        assert_eq!(
+            super::cpu_text(&s, Some(40)),
+            "━ CPU 85 % (limit 640 %: 40 % of the computer)"
+        );
     }
 }

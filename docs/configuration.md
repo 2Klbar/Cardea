@@ -14,8 +14,9 @@ Cardea's configuration is plain JSON. It is read and checked, never executed. Ev
 ## Sandboxes and profiles
 
 Only `schema`, `id` and `name` are required. Every other setting takes its default, and the defaults follow the
-trust level: in a file with `"trust": "untrusted"`, a missing `home.disposable` means a disposable home. A
-setting you write wins over the default.
+trust level: in a file with `"trust": "untrusted"`, a missing `home.disposable` means a disposable home, and
+missing limits mean the Untrusted ones (4 GB, 50 %, 1024 processes). A setting you write wins over the default,
+`null` included (`"ram_limit_gb": null`: no RAM limit).
 
 ```json
 { "schema": 1, "id": "scratch", "name": "Scratch", "trust": "untrusted" }
@@ -49,6 +50,7 @@ cardea profile show empty
 | Commands (`exec`) | A list of arguments, never a shell line; `{folder}` only as a whole argument of a per-folder service |
 | Apps needing X11 | `capabilities.x11` must be `isolated` or `host` |
 | App schemes (`apps[].schemes`) | 1 to 32 lowercase letters, digits, `+`, `.`, `-`, starting with a letter; never a browser scheme (`http`, `https`, `file`, `ftp`, `ftps`, `ws`, `wss`, `data`, `javascript`, `about`, `blob`, `view-source`, `resource`, `chrome`); each at most once per sandbox; not on a terminal app |
+| Resource limits (`security`) | `ram_limit_gb` 1 to 1024, `cpu_limit_percent` 1 to 100, `pids_limit` 64 to 4194304; `null`: no limit |
 | Allowed link hosts (`links.allowed`) | Lowercase domain names (non-Latin ones as `xn--…`), no port, no IP address, each once |
 
 Unknown fields are errors, so a typo never goes unnoticed.

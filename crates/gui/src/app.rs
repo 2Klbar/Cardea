@@ -48,7 +48,9 @@ pub const IMPORT_PATH: &str = "import-path";
 pub const EXPORT_PATH: &str = "export-path";
 pub const SET_LOCATION: &str = "set-location";
 pub const SET_TERMINAL: &str = "set-terminal";
-pub const ADV_RAM: &str = "adv-ram";
+pub const SEC_RAM: &str = "sec-ram";
+pub const SEC_CPU: &str = "sec-cpu";
+pub const SEC_PIDS: &str = "sec-pids";
 pub const ADV_LANGS: &str = "adv-langs";
 pub const ADV_DUP: &str = "adv-dup";
 pub const ADV_PROFILE: &str = "adv-profile";
@@ -299,6 +301,8 @@ pub struct Sample {
     pub cpu: f32,
     pub memory: u64,
     pub limit: Option<u64>,
+    /// In the unit of `cpu`.
+    pub cpu_limit: Option<f32>,
 }
 
 pub enum Link {
@@ -342,6 +346,8 @@ pub enum Message {
     RunChecks,
     OpenFolder(String),
     AdvancedSave,
+    /// The Resources card of the Security page: RAM, CPU and process limits.
+    ResourcesSave,
     Duplicate(String),
     ExportSandbox(String),
     AskStop(String),
@@ -910,20 +916,70 @@ impl App {
                     self.notice = Some(format!("cannot open {path}: {e}"));
                 }
             }
+            Message::ResourcesSave => {
+                let Page::Sandbox(id, _) = &self.page else {
+                    return Task::none();
+                };
+                let id = id.clone();
+                let Some(mut c) = self.open_config().cloned() else {
+                    return Task::none();
+                };
+                // Empty or "none": no limit. Validation (ranges) is the daemon's.
+                let parse = |key: &'static str, what: &str| -> Result<Option<u32>, String> {
+                    match self.value(key).trim() {
+                        "" | "none" => Ok(None),
+                        v => v
+                            .parse::<u32>()
+                            .map(Some)
+                            .map_err(|_| format!("{v:?} is not a number ({what})")),
+                    }
+                };
+                let limits = parse(SEC_RAM, "GB of RAM").and_then(|ram| {
+                    let cpu = parse(SEC_CPU, "% of the CPU")?;
+                    Ok((ram, cpu, parse(SEC_PIDS, "processes")?))
+                });
+                let (ram, cpu, pids) = match limits {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.notice = Some(e);
+                        return Task::none();
+                    }
+                };
+                let Ok(cpu) = cpu.map(u8::try_from).transpose() else {
+                    self.notice = Some("the CPU limit is a percentage: 1 to 100".into());
+                    return Task::none();
+                };
+                c.security.set_limits(cardea_core::model::Limits {
+                    ram_gb: ram,
+                    cpu_percent: cpu,
+                    pids,
+                });
+                // A RAM limit below what the sandbox uses now: the kernel reclaims, then stops processes.
+                let used = self.stats.get(&id).and_then(|q| q.back()).map(|s| s.memory);
+                let running = self
+                    .sandboxes
+                    .iter()
+                    .any(|s| s.id == id && s.state == cardea_core::state::State::Running);
+                if let (Some(gb), Some(used), true) = (ram, used, running)
+                    && (u64::from(gb) << 30) < used
+                {
+                    self.dialog = Some(Dialog::Change {
+                        id,
+                        config: Box::new(c),
+                        warnings: vec![format!(
+                            "The sandbox uses {} now, more than the new limit of {gb} GB: the system will take                              memory back from it, then stop processes inside it.",
+                            crate::ui::all::gb(used)
+                        )],
+                        ack: false,
+                    });
+                    self.focus = Some("dlg:cancel".into());
+                    return Task::none();
+                }
+                return self.update(Message::Change(Box::new(c)));
+            }
             Message::AdvancedSave => {
                 if let Some(c) = self.open_config() {
                     let mut c = c.clone();
-                    let ram = self.value(ADV_RAM);
-                    c.security.ram_limit_gb = match ram.as_str() {
-                        "" | "none" => None,
-                        v => match v.parse::<u32>() {
-                            Ok(n) if n > 0 => Some(n),
-                            _ => {
-                                self.notice = Some(format!("{v:?} is not a number of GB"));
-                                return Task::none();
-                            }
-                        },
-                    };
                     let langs = self.value(ADV_LANGS);
                     c.appearance.languages = langs
                         .split([',', ' '])
@@ -1211,6 +1267,20 @@ impl App {
         Task::none()
     }
 
+    /// The Resources fields of the Security page, from the sandbox's configuration.
+    fn fill_limits(&mut self, id: &str) {
+        if let Some(c) = self.configs.get(id) {
+            let l = c.security.limits();
+            let show = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
+            let fields = [
+                (SEC_RAM, show(l.ram_gb)),
+                (SEC_CPU, show(l.cpu_percent.map(u32::from))),
+                (SEC_PIDS, show(l.pids)),
+            ];
+            self.fields.extend(fields);
+        }
+    }
+
     /// The configuration of the sandbox whose page is open.
     fn open_config(&self) -> Option<&Config> {
         match &self.page {
@@ -1433,16 +1503,11 @@ impl App {
                     self.call(Method::Disk { id: id.clone() }, Then::Disk(id));
                 }
             }
+            Page::Sandbox(id, Section::Security) => self.fill_limits(&id.clone()),
             Page::Sandbox(id, Section::Advanced) => {
                 self.call(Method::Disk { id: id.clone() }, Then::Disk(id.clone()));
                 if let Some(c) = self.configs.get(id) {
-                    let ram = c
-                        .security
-                        .ram_limit_gb
-                        .map(|g| g.to_string())
-                        .unwrap_or_default();
                     let langs = c.appearance.languages.join(", ");
-                    self.fields.insert(ADV_RAM, ram);
                     self.fields.insert(ADV_LANGS, langs);
                     self.fields
                         .insert(ADV_EXPORT, format!("~/{id}.sandbox.json"));
@@ -1571,7 +1636,14 @@ impl App {
             Then::Status(id) => {
                 if let Some(s) = parse::<Status>(value) {
                     self.missing.insert(id.clone(), s.missing_folders);
-                    self.configs.insert(id, s.config);
+                    let limits = s.config.security.limits();
+                    let old = self.configs.insert(id.clone(), s.config);
+                    // New limits (a trust preset, a save): the Resources fields follow, not while typing otherwise.
+                    if old.is_none_or(|o| o.security.limits() != limits)
+                        && self.page == Page::Sandbox(id.clone(), Section::Security)
+                    {
+                        self.fill_limits(&id);
+                    }
                 }
             }
             Then::Folders => {
@@ -1725,12 +1797,14 @@ impl App {
                 cpu,
                 memory,
                 memory_limit,
+                cpu_limit,
             } => {
                 let q = self.stats.entry(id).or_default();
                 q.push_back(Sample {
                     cpu,
                     memory,
                     limit: memory_limit,
+                    cpu_limit,
                 });
                 if q.len() > SAMPLES {
                     q.pop_front();

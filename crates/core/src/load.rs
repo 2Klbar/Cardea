@@ -165,6 +165,29 @@ mod tests {
         .unwrap();
         assert!(c.home.disposable && c.security.isolated_uid);
         assert_eq!(c.firewall.blocked, Blocked::Drop);
+        assert_eq!(
+            (
+                c.security.ram_limit_gb,
+                c.security.cpu_limit_percent,
+                c.security.pids_limit
+            ),
+            (Some(4), Some(50), Some(1024))
+        );
+        // Written before the CPU and process limits existed: those two come from the preset, "no RAM limit" stays.
+        let c = config(
+            r#"{ "schema": 1, "id": "t", "name": "T", "trust": "untrusted",
+                 "security": { "seccomp": true, "isolated_uid": true, "ram_limit_gb": null } }"#,
+            Kind::Sandbox,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                c.security.ram_limit_gb,
+                c.security.cpu_limit_percent,
+                c.security.pids_limit
+            ),
+            (None, Some(50), Some(1024))
+        );
         // A field set by hand wins over the preset.
         let c = config(
             r#"{ "schema": 1, "id": "t", "name": "T", "trust": "untrusted", "home": { "disposable": false } }"#,

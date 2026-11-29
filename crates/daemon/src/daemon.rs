@@ -14,7 +14,7 @@ use cardea_core::services::{Instance, InstanceState};
 use cardea_core::state::{self, Action, Flags, State};
 use cardea_core::{apps, packages};
 use cardea_core::{builtin, load, risk, validate};
-use cardea_engine::{Engine, Exec, Progress, Report, Sandbox, Started, Watch};
+use cardea_engine::{Engine, Exec, Progress, Report, Sandbox, Started, Watch, files};
 use cardea_proto::{
     Disk, Error, ErrorCode, Event, ExecStarted, Method, ProfileInfo, Saved, Status, Summary, Task,
 };
@@ -119,6 +119,9 @@ pub struct Daemon {
 impl Daemon {
     /// Loads the registered sandboxes (needs a Tokio runtime).
     pub fn open(paths: Paths, engine: Arc<dyn Engine>) -> Result<Arc<Daemon>, String> {
+        if let Err(e) = store::private_folders(&paths) {
+            eprintln!("cardea daemon: {e}");
+        }
         let registry = store::load_registry(&paths)?;
         if let Ok(s) = store::load_settings(&paths)
             && let Err(e) = menu::tray_autostart(&paths, s.tray_at_login)
@@ -127,7 +130,9 @@ impl Daemon {
         }
         let mut sandboxes = BTreeMap::new();
         for r in &registry.sandboxes {
-            let entry = match store::load_config(&r.folder) {
+            let entry = match store::load_config(&r.folder)
+                .and_then(|c| store::secure_folder(&r.folder).map(|()| c))
+            {
                 Ok(config) => Entry::new(config, r.folder.clone(), State::Stopped),
                 Err(e) => {
                     let mut config = Config::defaults(cardea_core::model::Trust::Work);
@@ -139,6 +144,29 @@ impl Daemon {
                 }
             };
             sandboxes.insert(r.id.clone(), entry);
+        }
+        // Sandboxes that share a home (made before this check, or edited by hand) cannot start until fixed.
+        let conflicts: Vec<(String, String)> = sandboxes
+            .values()
+            .filter(|e| e.state != State::Error)
+            .filter_map(|e| {
+                home_conflict(
+                    &paths,
+                    (&e.config.id, &e.config, &e.folder),
+                    sandboxes.values(),
+                )
+                .map(|(field, m)| {
+                    (
+                        e.config.id.clone(),
+                        format!("{m}; change {field} of one of them"),
+                    )
+                })
+            })
+            .collect();
+        for (id, message) in conflicts {
+            let e = sandboxes.get_mut(&id).expect("listed above");
+            e.state = State::Error;
+            e.error = Some(message);
         }
         let (events, _) = broadcast::channel(1024);
         let daemon = Arc::new(Daemon {
@@ -330,15 +358,18 @@ impl Daemon {
     fn on_watch(&self, w: Watch) {
         match w {
             Watch::Stats { id, cpu, memory } => {
-                let limit = match self.lock().sandboxes.get(&id) {
-                    Some(e) if e.state == State::Running => e.config.security.ram_limit_gb,
+                let limits = match self.lock().sandboxes.get(&id) {
+                    Some(e) if e.state == State::Running => e.config.security.limits(),
                     _ => return,
                 };
                 self.emit(Event::Stats {
                     id,
                     cpu,
                     memory,
-                    memory_limit: limit.map(|gb| u64::from(gb) << 30),
+                    memory_limit: limits.ram_gb.map(|gb| u64::from(gb) << 30),
+                    cpu_limit: limits
+                        .cpu_percent
+                        .map(|p| f32::from(p) * cardea_engine::host_cpus() as f32),
                 });
             }
             Watch::Exited { id, code, sidecar } => {
@@ -553,7 +584,7 @@ impl Daemon {
                     .map_err(internal)
             }),
             Method::SetConfig { id, config } => {
-                let saved = self.set_config(&id, &config);
+                let saved = self.set_config(&id, &config).await;
                 if saved.is_ok() {
                     self.kick_firewall(&id);
                 }
@@ -926,6 +957,14 @@ impl Daemon {
                 format!("the settings are not valid:\n{e}"),
             )
         })?;
+        if let Some(l) = settings
+            .sandbox_location
+            .as_deref()
+            .filter(|l| !l.trim().is_empty())
+        {
+            cardea_engine::files::check_location(&self.paths.expand(l.trim()))
+                .map_err(|e| fail(ErrorCode::InvalidConfig, e))?;
+        }
         store::save_settings(&self.paths, settings).map_err(internal)?;
         menu::tray_autostart(&self.paths, settings.tray_at_login).map_err(internal)?;
         Ok(Value::Null)
@@ -1060,6 +1099,8 @@ impl Daemon {
                 format!("{} is not an absolute folder", location.display()),
             ));
         }
+        cardea_engine::files::check_location(&location)
+            .map_err(|e| fail(ErrorCode::BadRequest, e))?;
         let folder = location.join(&config.id);
         if folder.exists() && fs::read_dir(&folder).map_err(internal)?.next().is_some() {
             return Err(fail(
@@ -1092,34 +1133,45 @@ impl Daemon {
     /// Creates the sandbox folder and files and registers it, in Building state.
     fn register(&self, config: &Config, folder: &Path) -> Result<Summary, Error> {
         let mut inner = self.lock();
-        let home = home_of(&self.paths, config, folder);
-        if let Some(other) = inner
-            .sandboxes
-            .values()
-            .find(|e| home_of(&self.paths, &e.config, &e.folder) == home)
-        {
+        if let Some((_, conflict)) = home_conflict(
+            &self.paths,
+            (&config.id, config, folder),
+            inner.sandboxes.values(),
+        ) {
             return Err(fail(
                 ErrorCode::AlreadyExists,
-                format!(
-                    "the home {} is already used by sandbox {:?}",
-                    self.paths.display(&home),
-                    other.config.id
-                ),
+                format!("{conflict}: a home is used by one sandbox only"),
             ));
         }
-        for dir in [folder.join("home"), folder.join("state")] {
-            fs::create_dir_all(dir).map_err(internal)?;
-        }
-        store::save_config(folder, config).map_err(internal)?;
-        if let Err(e) = menu::sync(&self.paths, config, true) {
-            eprintln!("cardea daemon: menu entries of {}: {e}", config.id);
-        }
-        inner.registry.schema = 1;
-        inner.registry.sandboxes.push(Registered {
-            id: config.id.clone(),
-            folder: folder.to_owned(),
-        });
-        store::save_registry(&self.paths, &inner.registry).map_err(internal)?;
+        // The registry on disk first, then memory (R5): a failure leaves nothing of this sandbox behind.
+        let existed = folder.exists();
+        let made = store::create_folder(folder)
+            .and_then(|()| store::save_config(folder, config))
+            .and_then(|()| {
+                if let Err(e) = menu::sync(&self.paths, config, true) {
+                    eprintln!("cardea daemon: menu entries of {}: {e}", config.id);
+                }
+                let mut registry = inner.registry.clone();
+                registry.schema = 1;
+                registry.sandboxes.push(Registered {
+                    id: config.id.clone(),
+                    folder: folder.to_owned(),
+                });
+                store::save_registry(&self.paths, &registry).map(|()| registry)
+            });
+        let registry = match made {
+            Ok(r) => r,
+            Err(e) => {
+                // Only what this call made: an empty folder chosen by hand stays, empty.
+                let _ = fs::remove_dir_all(folder);
+                if existed {
+                    let _ = fs::create_dir(folder);
+                }
+                let _ = menu::remove_all(&self.paths, &config.id, true);
+                return Err(internal(e));
+            }
+        };
+        inner.registry = registry;
         let entry = Entry::new(config.clone(), folder.to_owned(), State::Building);
         let summary = self.summary(&entry);
         inner.sandboxes.insert(config.id.clone(), entry);
@@ -1323,6 +1375,18 @@ impl Daemon {
 
     /// The engine's start, then the first start: the home packages it lacks and the first-start script.
     async fn start_all(&self, sb: &Sandbox<'_>, p: Progress) -> Result<State, (State, String)> {
+        store::secure_folder(sb.folder).map_err(|e| (State::Error, e))?;
+        let conflict = home_conflict(
+            &self.paths,
+            (&sb.config.id, sb.config, sb.folder),
+            self.lock().sandboxes.values(),
+        );
+        if let Some((field, conflict)) = conflict {
+            return Err((
+                State::Error,
+                format!("{conflict}; change {field} of one of them before starting"),
+            ));
+        }
         self.engine
             .start(sb, p.clone())
             .await
@@ -1666,13 +1730,25 @@ impl Daemon {
             }
             return Err(fail(ErrorCode::Internal, m));
         }
+        // The registry on disk first, then memory (R5): a failed save keeps the sandbox listed, to delete again.
         let mut inner = self.lock();
+        let mut registry = inner.registry.clone();
+        registry.sandboxes.retain(|r| r.id != id);
+        if let Err(e) = store::save_registry(&self.paths, &registry) {
+            if let Some(e) = inner.sandboxes.get_mut(id) {
+                e.task = None;
+            }
+            self.changed(&inner, id);
+            return Err(fail(
+                ErrorCode::Internal,
+                format!("{id} is not deleted: the list of sandboxes could not be saved ({e})"),
+            ));
+        }
+        inner.registry = registry;
         let entry = inner
             .sandboxes
             .remove(id)
             .expect("entry is kept while deleting");
-        inner.registry.sandboxes.retain(|r| r.id != id);
-        store::save_registry(&self.paths, &inner.registry).map_err(internal)?;
         drop(inner);
         // Only a folder that is a sandbox folder is removed.
         if !keep_home && store::config_file(&entry.folder).exists() {
@@ -1696,14 +1772,14 @@ impl Daemon {
         Ok(Value::Null)
     }
 
-    fn set_config(&self, id: &str, text: &str) -> Reply {
+    async fn set_config(&self, id: &str, text: &str) -> Reply {
         let new = load::config(text, Kind::Sandbox).map_err(|e| {
             fail(
                 ErrorCode::InvalidConfig,
                 format!("the configuration is not valid:\n{e}"),
             )
         })?;
-        self.save(id, new)
+        self.save_live(id, new).await
     }
 
     fn set_folders(&self, id: &str, folders: Vec<Folder>, protected: Option<Vec<String>>) -> Reply {
@@ -1733,8 +1809,49 @@ impl Daemon {
         self.save(id, new)
     }
 
-    /// Saves a validated configuration and says what it needs to apply.
+    /// Saves a validated configuration and says what it needs to apply. New limits of a running sandbox wait
+    /// for its restart; [`Daemon::save_live`] applies them at once.
     fn save(&self, id: &str, new: Config) -> Reply {
+        self.store(id, new, false).map(|(saved, _)| saved)
+    }
+
+    /// Like [`Daemon::save`], but new limits of a running sandbox are applied at once through the engine; a
+    /// restart is asked only when that fails, with the reason in the log.
+    async fn save_live(&self, id: &str, new: Config) -> Reply {
+        let (saved, live) = self.store(id, new, true)?;
+        let Some(config) = live else {
+            return Ok(saved);
+        };
+        let saved = match self.engine.set_limits(&config).await {
+            Ok(()) => {
+                self.log(
+                    id,
+                    "Configuration changed (new limits applied to the running sandbox)",
+                );
+                Saved::Applied
+            }
+            Err(e) => {
+                let mut inner = self.lock();
+                if let Some(entry) = inner.sandboxes.get_mut(id) {
+                    entry.flags.restart_required = true;
+                }
+                self.changed(&inner, id);
+                drop(inner);
+                self.log(
+                    id,
+                    &format!(
+                        "Configuration changed (restart required: the limits could not change while it runs: {e})"
+                    ),
+                );
+                Saved::RestartRequired
+            }
+        };
+        ok(saved)
+    }
+
+    /// Validated configuration to disk and memory. With `live`, limits-only changes of a running sandbox are not
+    /// logged nor flagged: the config is returned for the caller to apply.
+    fn store(&self, id: &str, new: Config, live: bool) -> Result<(Value, Option<Config>), Error> {
         let mut inner = self.lock();
         let e = inner.sandboxes.get(id).ok_or_else(|| not_found(id))?;
         if new.id != id {
@@ -1749,19 +1866,12 @@ impl Daemon {
                 format!("{id} is busy: {} in progress", t.label),
             ));
         }
-        let home = home_of(&self.paths, &new, &e.folder);
-        if let Some(other) = inner
-            .sandboxes
-            .values()
-            .find(|o| o.config.id != id && home_of(&self.paths, &o.config, &o.folder) == home)
+        if let Some((field, conflict)) =
+            home_conflict(&self.paths, (id, &new, &e.folder), inner.sandboxes.values())
         {
             return Err(fail(
                 ErrorCode::InvalidConfig,
-                format!(
-                    "  - home.path: {} is already the home of sandbox {:?}",
-                    self.paths.display(&home),
-                    other.config.id
-                ),
+                format!("  - {field}: {conflict}: a home is used by one sandbox only"),
             ));
         }
         let e = inner.sandboxes.get_mut(id).expect("checked above");
@@ -1771,28 +1881,34 @@ impl Daemon {
         if let Err(err) = menu::sync(&self.paths, &new, true) {
             eprintln!("cardea daemon: menu entries of {id}: {err}");
         }
+        let running = e.state == State::Running;
+        let apply_live = live && running && change == Impact::Live;
         let saved = match change {
             Impact::None => Saved::Applied,
-            Impact::Restart if e.state == State::Running => {
+            Impact::Live if apply_live => Saved::Applied,
+            Impact::Restart | Impact::Live if running => {
                 e.flags.restart_required = true;
                 Saved::RestartRequired
             }
-            Impact::Restart => Saved::Applied,
+            Impact::Restart | Impact::Live => Saved::Applied,
             Impact::Rebuild => {
                 e.flags.rebuild_required = e.state != State::BuildFailed;
                 Saved::RebuildRequired
             }
         };
+        let live = apply_live.then(|| new.clone());
         e.config = new;
         self.changed(&inner, id);
         drop(inner);
-        let what = match saved {
-            Saved::Applied => "applied",
-            Saved::RestartRequired => "restart required",
-            Saved::RebuildRequired => "rebuild required",
-        };
-        self.log(id, &format!("Configuration changed ({what})"));
-        ok(saved)
+        if live.is_none() {
+            let what = match saved {
+                Saved::Applied => "applied",
+                Saved::RestartRequired => "restart required",
+                Saved::RebuildRequired => "rebuild required",
+            };
+            self.log(id, &format!("Configuration changed ({what})"));
+        }
+        Ok((ok(saved)?, live))
     }
 }
 
@@ -1823,6 +1939,77 @@ fn home_of(paths: &Paths, config: &Config, folder: &Path) -> PathBuf {
         .path
         .as_deref()
         .map_or_else(|| folder.join("home"), |p| paths.expand(p))
+}
+
+/// What a sandbox mounts read-write or read-only from the host, as canonical paths: its home (when persistent)
+/// and its shared folders.
+fn claims(paths: &Paths, config: &Config, folder: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let home = (!config.home.disposable).then(|| files::canonical(&home_of(paths, config, folder)));
+    let shared = config
+        .folders
+        .iter()
+        .map(|f| files::canonical(&paths.expand(&f.host)))
+        .collect();
+    (home, shared)
+}
+
+/// R13: no sandbox's home or shared folder may be, contain or be inside another sandbox's home. The first
+/// conflict between sandbox `id` and the `others`, as (field of `id`'s configuration, message naming both).
+fn home_conflict<'a>(
+    paths: &Paths,
+    (id, config, folder): (&str, &Config, &Path),
+    others: impl IntoIterator<Item = &'a Entry>,
+) -> Option<(&'static str, String)> {
+    let (home, shared) = claims(paths, config, folder);
+    let show = |p: &Path| paths.display(p);
+    for o in others.into_iter().filter(|o| o.config.id != id) {
+        let other = &o.config.id;
+        let (o_home, o_shared) = claims(paths, &o.config, &o.folder);
+        if let (Some(h), Some(oh)) = (&home, &o_home)
+            && let Some(r) = files::relation(h, oh)
+        {
+            return Some((
+                "home.path",
+                format!(
+                    "the home {} of {id:?} {} the home {} of sandbox {other:?}",
+                    show(h),
+                    r.words(),
+                    show(oh)
+                ),
+            ));
+        }
+        if let Some(oh) = &o_home
+            && let Some((f, r)) = shared
+                .iter()
+                .find_map(|f| files::relation(f, oh).map(|r| (f, r)))
+        {
+            return Some((
+                "folders",
+                format!(
+                    "the shared folder {} of {id:?} {} the home {} of sandbox {other:?}",
+                    show(f),
+                    r.words(),
+                    show(oh)
+                ),
+            ));
+        }
+        if let Some(h) = &home
+            && let Some((f, r)) = o_shared
+                .iter()
+                .find_map(|f| files::relation(f, h).map(|r| (f, r)))
+        {
+            return Some((
+                "home.path",
+                format!(
+                    "the shared folder {} of sandbox {other:?} {} the home {} of {id:?}",
+                    show(f),
+                    r.words(),
+                    show(h)
+                ),
+            ));
+        }
+    }
+    None
 }
 
 fn capitalize(s: &str) -> String {
@@ -1867,6 +2054,372 @@ fn tail(out: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cardea_engine::BoxFuture;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// An engine that does nothing and always succeeds.
+    struct Fake;
+
+    /// An engine whose live limit change fails.
+    struct NoLive;
+
+    impl Engine for NoLive {
+        fn build<'a>(
+            &'a self,
+            _: &'a Sandbox<'a>,
+            _: Progress,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(
+            &'a self,
+            _: &'a Sandbox<'a>,
+            _: Progress,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop<'a>(&'a self, _: &'a str, _: Progress) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl Engine for Fake {
+        fn set_limits<'a>(&'a self, _: &'a Config) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn build<'a>(
+            &'a self,
+            _: &'a Sandbox<'a>,
+            _: Progress,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(
+            &'a self,
+            _: &'a Sandbox<'a>,
+            _: Progress,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop<'a>(&'a self, _: &'a str, _: Progress) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn paths(root: &Path) -> Paths {
+        Paths {
+            config: root.join("config"),
+            data: root.join("data"),
+            runtime: root.join("runtime"),
+            sandboxes: root.join("Sandboxes"),
+            home: root.to_path_buf(),
+            podman: root.join("podman.sock"),
+            applications: root.join("applications"),
+            icons: root.join("icons"),
+            autostart: root.join("autostart"),
+        }
+    }
+
+    async fn create(d: &Arc<Daemon>, config: &str) -> Reply {
+        let r = d
+            .handle(Method::Create {
+                profile: None,
+                name: None,
+                config: Some(config.to_owned()),
+                location: None,
+            })
+            .await
+            .0;
+        if r.is_ok() {
+            // The build (instant here) ends with the sandbox stopped.
+            for _ in 0..100 {
+                if d.lock().sandboxes.values().all(|e| e.task.is_none()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        r
+    }
+
+    fn config(id: &str) -> String {
+        format!(
+            r#"{{ "schema": 1, "id": "{id}", "name": "{id}", "base_image": "docker.io/library/debian:trixie-slim" }}"#
+        )
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// R3: under the usual umask, what Cardea saves is yours alone.
+    #[tokio::test]
+    async fn saved_files_are_private() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        create(&d, &config("a")).await.unwrap();
+        let folder = p.sandboxes.join("a");
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("home")), 0o700);
+        assert_eq!(mode(&folder.join("state")), 0o700);
+        assert_eq!(mode(&folder.join("sandbox.json")), 0o600);
+        assert_eq!(mode(&p.registry()), 0o600);
+        assert_eq!(mode(&p.data), 0o700);
+        assert_eq!(mode(&p.log("a")), 0o600);
+        // An existing folder opened up by hand is tightened again before a start.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        d.handle(Method::Start {
+            id: "a".into(),
+            password: None,
+        })
+        .await
+        .0
+        .unwrap();
+        for _ in 0..100 {
+            if d.lock().sandboxes["a"].task.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(mode(&folder), 0o700);
+    }
+
+    /// R3: sandboxes are not placed where other users could change them.
+    #[tokio::test]
+    async fn shared_location_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let shared = t.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        let e = d
+            .handle(Method::Create {
+                profile: None,
+                name: None,
+                config: Some(config("a")),
+                location: Some(shared.display().to_string()),
+            })
+            .await
+            .0
+            .unwrap_err();
+        assert!(e.message.contains("other users"), "{}", e.message);
+        assert!(!shared.join("a").exists());
+    }
+
+    /// Makes the registry impossible to save: its folder becomes a file.
+    fn break_registry(p: &Paths) {
+        fs::remove_dir_all(&p.data).unwrap();
+        fs::write(&p.data, "").unwrap();
+    }
+
+    fn mend_registry(p: &Paths) {
+        fs::remove_file(&p.data).unwrap();
+        fs::create_dir(&p.data).unwrap();
+    }
+
+    /// R5: a create whose registry save fails leaves nothing behind.
+    #[tokio::test]
+    async fn failed_create_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        break_registry(&p);
+        assert!(create(&d, &config("a")).await.is_err());
+        assert!(d.lock().sandboxes.is_empty());
+        assert!(d.lock().registry.sandboxes.is_empty());
+        assert!(!p.sandboxes.join("a").exists());
+        mend_registry(&p);
+        create(&d, &config("a")).await.unwrap();
+        assert_eq!(d.lock().registry.sandboxes.len(), 1);
+    }
+
+    /// R5: a delete whose registry save fails keeps the sandbox, in memory and on disk; a retry works.
+    #[tokio::test]
+    async fn failed_delete_keeps_the_sandbox() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        create(&d, &config("a")).await.unwrap();
+        let delete = || {
+            d.handle(Method::Delete {
+                id: "a".into(),
+                keep_home: false,
+            })
+        };
+        break_registry(&p);
+        let e = delete().await.0.unwrap_err();
+        assert!(e.message.contains("not deleted"), "{}", e.message);
+        assert!(d.lock().sandboxes["a"].task.is_none());
+        assert_eq!(d.lock().registry.sandboxes.len(), 1);
+        assert!(p.sandboxes.join("a/sandbox.json").exists());
+        mend_registry(&p);
+        delete().await.0.unwrap();
+        assert!(d.lock().sandboxes.is_empty());
+        assert!(!p.sandboxes.join("a").exists());
+        let saved = store::load_registry(&p).unwrap();
+        assert!(saved.sandboxes.is_empty());
+    }
+
+    fn with_home(id: &str, home: &Path) -> String {
+        format!(
+            r#"{{ "schema": 1, "id": "{id}", "name": "{id}", "base_image": "docker.io/library/debian:trixie-slim",
+                 "home": {{ "path": "{}" }} }}"#,
+            home.display()
+        )
+    }
+
+    fn with_folder(id: &str, host: &Path) -> String {
+        format!(
+            r#"{{ "schema": 1, "id": "{id}", "name": "{id}", "base_image": "docker.io/library/debian:trixie-slim",
+                 "folders": [{{ "host": "{}", "mount": "/work/x", "mode": "rw" }}] }}"#,
+            host.display()
+        )
+    }
+
+    /// R13 (R2): homes compared as the folders they really are.
+    #[tokio::test]
+    async fn homes_never_overlap() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        let h = t.path().join("h");
+        create(&d, &with_home("a", &h)).await.unwrap();
+        // The same home through a link: refused, both sandboxes named.
+        std::os::unix::fs::symlink(&h, t.path().join("alias")).unwrap();
+        let e = create(&d, &with_home("b", &t.path().join("alias")))
+            .await
+            .unwrap_err();
+        assert!(
+            e.message.contains("\"a\"") && e.message.contains("\"b\""),
+            "{}",
+            e.message
+        );
+        // Nested, both ways.
+        let e = create(&d, &with_home("b", &h.join("inner")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("is inside"), "{}", e.message);
+        let e = create(&d, &with_home("b", t.path())).await.unwrap_err();
+        assert!(e.message.contains("contains"), "{}", e.message);
+        // A shared folder inside another sandbox's home, and the reverse.
+        let e = create(&d, &with_folder("b", &h.join("project")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("shared folder"), "{}", e.message);
+        // A default home (~/Sandboxes/dflt/home): sharing the whole Sandboxes folder contains it.
+        create(&d, &config("dflt")).await.unwrap();
+        let e = create(&d, &with_folder("b", &p.sandboxes))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("contains"), "{}", e.message);
+        // Unrelated: fine, including a name that only starts the same.
+        create(&d, &with_home("b", &t.path().join("h2")))
+            .await
+            .unwrap();
+        create(&d, &with_folder("c", &t.path().join("work")))
+            .await
+            .unwrap();
+        // A change of configuration is checked too.
+        let e = d
+            .handle(Method::SetConfig {
+                id: "c".into(),
+                config: with_home("c", &h.join("x")),
+            })
+            .await
+            .0
+            .unwrap_err();
+        assert!(e.message.contains("home.path"), "{}", e.message);
+    }
+
+    /// R13: sandboxes that already share a home (edited by hand) load in Error and cannot start.
+    #[tokio::test]
+    async fn sharing_found_at_daemon_start() {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        let h = t.path().join("h");
+        {
+            let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+            create(&d, &with_home("a", &h)).await.unwrap();
+            create(&d, &with_home("b", &t.path().join("h2")))
+                .await
+                .unwrap();
+        }
+        let b = p.sandboxes.join("b/sandbox.json");
+        let text = fs::read_to_string(&b).unwrap().replace("/h2", "/h/sub");
+        fs::write(&b, text).unwrap();
+        let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
+        let inner = d.lock();
+        for id in ["a", "b"] {
+            assert_eq!(inner.sandboxes[id].state, State::Error);
+            assert!(
+                inner.sandboxes[id]
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("home")
+            );
+        }
+    }
+
+    async fn idle(d: &Arc<Daemon>) {
+        for _ in 0..100 {
+            if d.lock().sandboxes.values().all(|e| e.task.is_none()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Running sandbox `a`, then its limits changed: what the daemon answers.
+    async fn change_limits(engine: Arc<dyn Engine>) -> (Value, Arc<Daemon>, tempfile::TempDir) {
+        let t = tempfile::tempdir().unwrap();
+        let d = Daemon::open(paths(t.path()), engine).unwrap();
+        create(&d, &config("a")).await.unwrap();
+        d.handle(Method::Start {
+            id: "a".into(),
+            password: None,
+        })
+        .await
+        .0
+        .unwrap();
+        idle(&d).await;
+        assert_eq!(d.lock().sandboxes["a"].state, State::Running);
+        let mut c = d.lock().sandboxes["a"].config.clone();
+        c.security.ram_limit_gb = Some(2);
+        c.security.cpu_limit_percent = Some(25);
+        let saved = d
+            .handle(Method::SetConfig {
+                id: "a".into(),
+                config: serde_json::to_string(&c).unwrap(),
+            })
+            .await
+            .0
+            .unwrap();
+        (saved, d, t)
+    }
+
+    /// 1.1.6: new limits reach a running sandbox without a restart; a restart is asked only if that fails.
+    #[tokio::test]
+    async fn limits_change_live() {
+        let (saved, d, _t) = change_limits(Arc::new(Fake)).await;
+        assert_eq!(saved, serde_json::json!("applied"));
+        {
+            let inner = d.lock();
+            assert!(!inner.sandboxes["a"].flags.restart_required);
+            assert_eq!(inner.sandboxes["a"].config.security.ram_limit_gb, Some(2));
+        }
+        let (saved, d, _t) = change_limits(Arc::new(NoLive)).await;
+        assert_eq!(saved, serde_json::json!("restart_required"));
+        assert!(d.lock().sandboxes["a"].flags.restart_required);
+    }
 
     #[test]
     fn slugs() {

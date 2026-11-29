@@ -193,6 +193,30 @@ pub fn config(c: &Config, kind: Kind) -> Result<(), Invalid> {
             format!("{gb} is out of range: use 1 to 1024, or null for no limit"),
         );
     }
+    if let Some(p) = c
+        .security
+        .cpu_limit_percent
+        .filter(|p| !(1..=100).contains(p))
+    {
+        r.add(
+            "security.cpu_limit_percent",
+            format!(
+                "{p} is out of range: use 1 to 100 (% of the host's CPU), or null for no limit"
+            ),
+        );
+    }
+    if let Some(n) = c
+        .security
+        .pids_limit
+        .filter(|n| !(64..=4_194_304).contains(n))
+    {
+        r.add(
+            "security.pids_limit",
+            format!(
+                "{n} is out of range: use 64 to 4194304 processes, or null for Podman's default"
+            ),
+        );
+    }
 
     // Firewall.
     for (zone, z) in [
@@ -1089,6 +1113,34 @@ mod tests {
             when: None,
         });
         assert_eq!(paths(&c, Kind::Sandbox), ["packages[0].source"]);
+    }
+
+    #[test]
+    fn resource_limit_ranges() {
+        let mut c = sandbox();
+        c.security.cpu_limit_percent = Some(0);
+        c.security.pids_limit = Some(10);
+        c.security.ram_limit_gb = Some(0);
+        assert_eq!(
+            paths(&c, Kind::Sandbox),
+            [
+                "security.ram_limit_gb",
+                "security.cpu_limit_percent",
+                "security.pids_limit"
+            ]
+        );
+        c.security.cpu_limit_percent = Some(100);
+        c.security.pids_limit = Some(64);
+        c.security.ram_limit_gb = Some(1);
+        assert_eq!(paths(&c, Kind::Sandbox), Vec::<String>::new());
+        c.security.cpu_limit_percent = Some(101);
+        assert_eq!(paths(&c, Kind::Sandbox), ["security.cpu_limit_percent"]);
+        // A configuration from before these fields loads, without limits.
+        let old: crate::model::Security = serde_json::from_str(
+            r#"{ "seccomp": true, "isolated_uid": false, "ram_limit_gb": 2 }"#,
+        )
+        .unwrap();
+        assert_eq!((old.cpu_limit_percent, old.pids_limit), (None, None));
     }
 
     #[test]

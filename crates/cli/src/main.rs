@@ -756,6 +756,23 @@ fn zone_text(name: &str, z: &Zone) -> String {
     }
 }
 
+/// "RAM 4 GB, CPU 50 %, 1024 processes"; "none" when nothing is limited.
+fn limits_text(l: cardea_core::model::Limits) -> String {
+    let parts: Vec<String> = [
+        l.ram_gb.map(|g| format!("RAM {g} GB")),
+        l.cpu_percent.map(|p| format!("CPU {p} %")),
+        l.pids.map(|n| format!("{n} processes")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 fn print_status(status: &Status) {
     let (s, c) = (&status.summary, &status.config);
     out!("{} ({}) — {}", s.name, s.id, state_text(s));
@@ -774,6 +791,7 @@ fn print_status(status: &Status) {
             "persistent".into()
         },
     );
+    row("Limits", limits_text(c.security.limits()));
     for (i, f) in c.folders.iter().enumerate() {
         let mode = format!("{:?}", f.mode).to_lowercase();
         row(

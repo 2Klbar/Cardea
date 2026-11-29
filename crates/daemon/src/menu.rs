@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 use cardea_core::apps;
 use cardea_core::model::Config;
+use cardea_engine::files;
 use resvg::{tiny_skia, usvg};
 
 use crate::paths::Paths;
@@ -28,7 +29,7 @@ pub fn save_icon(target: &Path, source: &str, bytes: &[u8]) -> Result<(), String
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    fs::write(target, png).map_err(|e| e.to_string())
+    files::write_file(target, &png, files::PUBLIC_FILE).map_err(|e| e.to_string())
 }
 
 fn rasterize(source: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -73,9 +74,7 @@ pub fn sync(paths: &Paths, c: &Config, mime: bool) -> std::io::Result<()> {
         let text = apps::menu_entry(c, a, &cardea, icon.exists().then_some(icon.as_path()));
         let file = paths.applications.join(&name);
         if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-            let tmp = paths.applications.join(format!(".{name}"));
-            fs::write(&tmp, text)?;
-            fs::rename(&tmp, &file)?;
+            files::write_file(&file, text.as_bytes(), files::PUBLIC_FILE)?;
         }
         wanted.push(name);
     }
@@ -164,9 +163,11 @@ fn forget_handler(paths: &Paths, scheme: &str, file: &str) -> std::io::Result<()
         }
     }
     if out != text {
-        let tmp = list.with_file_name(".mimeapps.list.cardea");
-        fs::write(&tmp, out)?;
-        fs::rename(&tmp, &list)?;
+        use std::os::unix::fs::PermissionsExt;
+        // Your file: its mode stays.
+        let mode =
+            fs::metadata(&list).map_or(files::PUBLIC_FILE, |m| m.permissions().mode() & 0o7777);
+        files::write_file(&list, out.as_bytes(), mode)?;
     }
     Ok(())
 }
@@ -187,14 +188,12 @@ pub fn tray_autostart(paths: &Paths, on: bool) -> std::io::Result<()> {
         PathBuf::from("cardea-tray")
     };
     fs::create_dir_all(&paths.autostart)?;
-    fs::write(
-        file,
-        format!(
-            "[Desktop Entry]\nType=Application\nName=Cardea tray\nComment=Sandboxes in the tray\nExec=\"{}\"\nIcon=cardea\n\
-             X-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
-            exec.display()
-        ),
-    )
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Cardea tray\nComment=Sandboxes in the tray\nExec=\"{}\"\nIcon=cardea\n\
+         X-GNOME-Autostart-enabled=true\nNoDisplay=true\n",
+        exec.display()
+    );
+    files::write_file(&file, text.as_bytes(), files::PUBLIC_FILE)
 }
 
 /// Removes every menu entry and icon of a sandbox.

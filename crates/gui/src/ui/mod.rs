@@ -1,6 +1,6 @@
 //! The window: sidebar, page, dialogs.
 
-mod all;
+pub mod all;
 mod apps;
 mod dialog;
 mod folders;

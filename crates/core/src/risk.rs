@@ -39,6 +39,14 @@ pub fn warnings(c: &Config) -> Vec<String> {
     {
         w.push("untrusted sandbox sharing your clipboard: its apps can read what you copy".into());
     }
+    if c.trust == Trust::Untrusted
+        && (c.security.ram_limit_gb.is_none() || c.security.cpu_limit_percent.is_none())
+    {
+        w.push(
+            "untrusted sandbox without a RAM or CPU limit: it can slow down your whole computer"
+                .into(),
+        );
+    }
     w
 }
 
@@ -53,6 +61,10 @@ mod tests {
         c.firewall.enabled = false;
         c.capabilities.kvm = true;
         assert_eq!(warnings(&c).len(), 2);
+        let mut u = Config::defaults(Trust::Untrusted);
+        assert!(warnings(&u).is_empty());
+        u.security.cpu_limit_percent = None;
+        assert_eq!(warnings(&u).len(), 1);
     }
 
     /// R6: loosening an Untrusted default is a risky setting, so the clients ask first.

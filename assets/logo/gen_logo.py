@@ -26,9 +26,8 @@ def glyph(t):
 
 
 def app_icon():
-    # One icon for menus and window lists, readable on light and dark: a dark tile with the light-theme glyph inverted.
-    d = THEMES["dark"]
-    inner = glyph(d).replace("<path", "<path", 1)
+    # One icon for menus and window lists, readable on light and dark: the dark-theme glyph on a dark tile.
+    inner = glyph(THEMES["dark"])
     return (f'<rect x="4" y="4" width="120" height="120" rx="26" fill="#1d2b33"/>'
             f'<g transform="translate(64 66) scale(.74) translate(-64 -66)">{inner}</g>')
 

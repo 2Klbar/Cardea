@@ -54,6 +54,15 @@ impl App {
         };
         let acts = match s.state {
             State::Running => vec![
+                // A login shell of the sandbox in a host terminal, like the tray's "Open a terminal".
+                (s.task.is_none()).then(|| {
+                    self.btn(
+                        "head:terminal",
+                        "› Terminal",
+                        Kind::Normal,
+                        Some(Message::Terminal(vec!["exec".into(), id.clone()])),
+                    )
+                }),
                 act(
                     Action::Restart,
                     "↻ Restart",
