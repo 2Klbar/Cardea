@@ -67,3 +67,20 @@ Many apps described as "X11" can run on Wayland with the right setting. Try this
 
 **Test on Wayland** (`cardea app <sandbox> <app> --test-wayland`) launches the app once without any X server. If
 a window appears, the app works on Wayland and Cardea offers to save the matching toolkit.
+
+## Title bar buttons
+
+A sandbox has no desktop settings service, so apps cannot ask your desktop how their title bar should look.
+Cardea gives them what it can:
+
+| App | Title bar |
+|---|---|
+| Qt apps (FreeCAD, KDE apps), GTK 3 apps without a header bar | Your desktop's own title bar, when your desktop draws title bars (KDE Plasma, Cinnamon) |
+| Electron and Chromium apps with a normal window frame | Your desktop's own title bar too (toolkit **Electron** asks for it) |
+| GTK apps with their own bar (header bar, GTK 4), and every app on GNOME | The app's own bar, with your desktop's buttons in your desktop's order |
+| Apps that draw their own bar and buttons (frameless Electron windows) | Unchanged, unless the app has an option for it |
+
+Your desktop's button order is read from your own GTK settings (`~/.config/gtk-3.0/settings.ini`, which KDE fills
+from its title bar settings) at each start of a sandbox; without it, GTK bars show minimize, maximize and close.
+Inside the sandbox it is a system-wide setting (`/etc/xdg/gtk-3.0/settings.ini`, `/etc/xdg/gtk-4.0/settings.ini`,
+read-only): a setting made in the sandbox's own GTK settings still wins.

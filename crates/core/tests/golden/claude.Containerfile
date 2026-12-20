@@ -7,6 +7,7 @@ RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh"
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","gnupg",""]
 COPY add-apt-repo.sh /usr/local/lib/cardea/add-apt-repo.sh
 RUN ["sh","/usr/local/lib/cardea/add-apt-repo.sh","claude-desktop","https://downloads.claude.ai/claude-desktop/apt/stable","stable","https://downloads.claude.ai/claude-desktop/key.asc","31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE","main"]
+RUN ["sh","/usr/local/lib/cardea/add-apt-repo.sh","google-chrome","https://dl.google.com/linux/chrome/deb/","stable","https://dl.google.com/linux/linux_signing_key.pub","EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796","main"]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","dbus",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","gnome-keyring",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","libgl1-mesa-dri",""]
@@ -58,9 +59,14 @@ RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh"
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","fonts-dejavu-core",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","fonts-noto-color-emoji",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","firefox-esr",""]
+RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","google-chrome-stable",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","claude-desktop",""]
 RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","freecad",""]
+RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","python3-numpy",""]
+RUN ["sh","-c","apt-get install -y --no-install-recommends \"$1${2:+=$2}\"","sh","python3-pil",""]
 RUN ["sh","-c","command -v locale-gen >/dev/null || exit 0; for l; do echo \"$l UTF-8\" >> /etc/locale.gen; done; locale-gen","sh","fr_FR.UTF-8","en_US.UTF-8"]
 COPY add-user.sh /usr/local/lib/cardea/add-user.sh
 RUN ["sh","/usr/local/lib/cardea/add-user.sh","sandbox","1000","1000","/home/sandbox"]
+COPY setup-build.sh /usr/local/lib/cardea/setup-build.sh
+RUN ["sh","-e","/usr/local/lib/cardea/setup-build.sh"]
 LABEL cardea.sandbox=claude

@@ -145,6 +145,10 @@ pub struct Host {
     pub links: Option<(PathBuf, PathBuf)>,
     /// The host's CPU cores, for `security.cpu_limit_percent`.
     pub cpus: u32,
+    /// `state/gtk-settings.ini`: the host's title bar button layout for GTK ([`crate::apps::gtk_settings`]).
+    pub gtk_settings: Option<PathBuf>,
+    /// `state/seccomp.json`, the hardened profile ([`crate::seccomp`]), when nested namespaces are off.
+    pub seccomp: Option<PathBuf>,
 }
 
 /// The CPU period of the limits, in µs (the kernel's default).
@@ -281,6 +285,11 @@ pub fn app(c: &Config, h: &Host) -> Value {
         })
     };
     let mut mounts = vec![bind(&h.machine_id, "/etc/machine-id", true)];
+    if let Some(ini) = &h.gtk_settings {
+        for gtk in ["gtk-3.0", "gtk-4.0"] {
+            mounts.push(bind(ini, &format!("/etc/xdg/{gtk}/settings.ini"), true));
+        }
+    }
     let mut volumes = vec![];
     match &h.home {
         Some(path) => {
@@ -402,6 +411,8 @@ pub fn app(c: &Config, h: &Host) -> Value {
     }
     if !c.security.seccomp {
         spec["seccomp_profile_path"] = json!("unconfined");
+    } else if let (false, Some(profile)) = (c.security.nested_namespaces, &h.seccomp) {
+        spec["seccomp_profile_path"] = json!(profile);
     }
     spec
 }
@@ -438,6 +449,8 @@ mod tests {
             keyrings: None,
             links: None,
             cpus: 8,
+            seccomp: None,
+            gtk_settings: None,
         }
     }
 
@@ -531,6 +544,49 @@ mod tests {
         );
         assert_eq!(app["volumes"], json!([]));
         assert!(app.get("seccomp_profile_path").is_none() && app.get("resource_limits").is_none());
+    }
+
+    #[test]
+    fn gtk_settings_mounted_read_only_for_gtk_3_and_4() {
+        let c = config();
+        let mut h = host(None);
+        h.gtk_settings = Some("/s/box/state/gtk-settings.ini".into());
+        let app = app(&c, &h);
+        let gtk: Vec<(&str, &str)> = app["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["source"] == "/s/box/state/gtk-settings.ini")
+            .map(|m| {
+                (
+                    m["destination"].as_str().unwrap(),
+                    m["options"][1].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            gtk,
+            [
+                ("/etc/xdg/gtk-3.0/settings.ini", "ro"),
+                ("/etc/xdg/gtk-4.0/settings.ini", "ro")
+            ]
+        );
+    }
+
+    /// R6: without nested namespaces the app gets the hardened profile; `seccomp: false` still wins.
+    #[test]
+    fn hardened_seccomp_only_without_nested_namespaces() {
+        let mut c = config();
+        let mut h = host(None);
+        h.seccomp = Some("/s/box/state/seccomp.json".into());
+        assert!(app(&c, &h).get("seccomp_profile_path").is_none());
+        c.security.nested_namespaces = false;
+        assert_eq!(
+            app(&c, &h)["seccomp_profile_path"],
+            "/s/box/state/seccomp.json"
+        );
+        c.security.seccomp = false;
+        assert_eq!(app(&c, &h)["seccomp_profile_path"], "unconfined");
     }
 
     #[test]

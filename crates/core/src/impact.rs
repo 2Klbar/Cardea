@@ -1,8 +1,11 @@
 //! What a config change needs before it applies: nothing, a restart or a rebuild.
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::Config;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Impact {
     /// Applies at once (names, icon, firewall, autostart, app list).
     None,

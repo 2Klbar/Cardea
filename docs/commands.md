@@ -118,6 +118,22 @@ Changes apply at the next start (a running sandbox shows **Restart required**).
   and depth are in `protected_paths` of `sandbox.json`.
 - **Missing folder**: a shared folder that does not exist is skipped at start, with a line in the log.
 - **One home, one sandbox**: a sandbox does not start while another container uses its home folder.
+- **Folders never shared**: a shared folder or a chosen home is refused, when saved and before each start, if it
+  is, or contains, one of the folders below; for most of them, a folder inside is refused too. Symbolic links are
+  followed first, so a link to one of them is refused the same way.
+
+  | Folder | Inside refused too |
+  |---|---|
+  | Your home folder (`~`) | No: `~/projects/site` is fine |
+  | `~/.config`, `~/.local`, `~/.ssh`, `~/.gnupg`, Cardea's settings and data | Yes |
+  | Your session's runtime folder (`/run/user/<uid>`), `/run`, `/var/run`, `/dev`, `/proc`, `/sys` | Yes |
+  | `/tmp` | No: `/tmp/build` is fine |
+  | The folder of your sandboxes (`~/Sandboxes`, or the one in the settings) | No |
+  | A sandbox's own folder | Yes, except its `home` as that sandbox's home |
+- **Untrusted and read-write**: a read-write shared folder in an Untrusted sandbox is a risky setting (a warning).
+- **A chosen home with an isolated user ID**: an isolated user ID takes its home over (its files become the
+  sandbox's). A chosen home folder (`home.path`) that still holds your own files is refused at start: choose an
+  empty folder, or turn the isolated user ID off.
 
 ## Editing a sandbox
 
@@ -146,6 +162,7 @@ The id of a sandbox cannot be changed.
 | `cardea profile export <id> <file>` | Write a profile to a file (`-`: the standard output) |
 | `cardea profile save <sandbox> <profile> [--name <n>]` | Save a sandbox's configuration as one of your profiles, without its shared folders, home path, hostname, start at login and IP addresses |
 | `cardea profile delete <id>` | Delete one of your profiles (built-in ones cannot be deleted) |
+| `cardea profile-update <sandbox> [--dry-run] [--all] [--key <key>]…` | List what the sandbox's profile changed since it was applied (`[x]`: ticked), then apply the ticked changes after asking; `--all` applies them without asking, `--dry-run` only lists, `--key` applies exactly the named changes (to take a conflict or a change that widens access). See [Update from the profile](concepts.md#update-from-the-profile) |
 | `cardea check <sandbox\|profile\|settings\|source> <file>` | Check a file and list every problem in it |
 
 ## Host check

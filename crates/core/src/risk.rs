@@ -1,6 +1,6 @@
 //! Risky settings of a sandbox, shown as persistent warnings (security R6, R7, R11).
 
-use crate::model::{Clipboard, Config, Trust, X11, ZoneMode};
+use crate::model::{Clipboard, Config, Mode, Trust, X11, ZoneMode};
 
 /// One line per risky setting that is on.
 pub fn warnings(c: &Config) -> Vec<String> {
@@ -27,8 +27,20 @@ pub fn warnings(c: &Config) -> Vec<String> {
     if c.capabilities.x11 == X11::Host {
         w.push("host X11: X11 apps of the sandbox can read keystrokes and screens of your other X11 apps".into());
     }
+    if c.trust == Trust::Untrusted && c.security.nested_namespaces && c.security.seccomp {
+        w.push(
+            "untrusted sandbox with nested namespaces: its programs reach more of the kernel"
+                .into(),
+        );
+    }
     if c.trust == Trust::Untrusted && !c.security.isolated_uid {
         w.push("untrusted sandbox running with your own user ID".into());
+    }
+    if c.trust == Trust::Untrusted && c.capabilities.gpu {
+        w.push("untrusted sandbox with the GPU: its programs reach your graphics drivers in the kernel".into());
+    }
+    if c.trust == Trust::Untrusted && c.folders.iter().any(|f| f.mode == Mode::Rw) {
+        w.push("untrusted sandbox with a read-write shared folder: its programs can change your files there".into());
     }
     if c.trust == Trust::Untrusted && !c.home.disposable {
         w.push("untrusted sandbox with a persistent home".into());
@@ -58,6 +70,14 @@ mod tests {
     fn defaults_have_no_warning_and_risky_settings_do() {
         let mut c = Config::defaults(Trust::Work);
         assert!(warnings(&c).is_empty());
+        // A Work sandbox shares read-write and uses the GPU without a warning.
+        c.capabilities.gpu = true;
+        c.folders.push(crate::model::Folder {
+            host: "/p/site".into(),
+            mount: "/work/site".into(),
+            mode: Mode::Rw,
+        });
+        assert!(warnings(&c).is_empty());
         c.firewall.enabled = false;
         c.capabilities.kvm = true;
         assert_eq!(warnings(&c).len(), 2);
@@ -75,7 +95,20 @@ mod tests {
         c.security.isolated_uid = false;
         c.home.disposable = false;
         c.capabilities.clipboard = Clipboard::Shared;
+        c.security.nested_namespaces = true;
+        c.folders.push(crate::model::Folder {
+            host: "/p/site".into(),
+            mount: "/work/site".into(),
+            mode: Mode::Rw,
+        });
+        c.capabilities.gpu = true;
         let w = warnings(&c);
+        assert!(
+            w.iter().any(|w| w.contains("read-write shared folder")),
+            "{w:?}"
+        );
+        assert!(w.iter().any(|w| w.contains("GPU")), "{w:?}");
+        assert!(w.iter().any(|w| w.contains("nested namespaces")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("your own user ID")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("persistent home")), "{w:?}");
         assert!(w.iter().any(|w| w.contains("clipboard")), "{w:?}");

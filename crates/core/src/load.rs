@@ -188,6 +188,13 @@ mod tests {
             ),
             (None, Some(50), Some(1024))
         );
+        // Nested namespaces, added in 1.2: an older file takes its preset's value.
+        assert!(!c.security.nested_namespaces);
+        let w = config(
+            r#"{ "schema": 1, "id": "t", "name": "T", "trust": "work" }"#,
+            Kind::Sandbox,
+        );
+        assert!(w.unwrap().security.nested_namespaces);
         // A field set by hand wins over the preset.
         let c = config(
             r#"{ "schema": 1, "id": "t", "name": "T", "trust": "untrusted", "home": { "disposable": false } }"#,

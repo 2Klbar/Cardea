@@ -32,10 +32,11 @@ flowchart LR
 | Sidebar | Every sandbox with its state; the open sandbox expands into its sections |
 | All sandboxes | Search, filter (All, Running, Stopped, Needs attention), one card per sandbox with its state, trust level, warnings, CPU / RAM of the last seconds, progress of a running task, and its actions |
 | Sandbox header | Name, state, trust level, warnings, and the actions the state allows: Terminal (a shell of the running sandbox in a terminal of your computer), Start, Stop, Restart, Retry build, Delete |
+| Profile changes | On the Overview of a sandbox made from a profile that changed since: **Review…** opens the list of changes (ticked or not, what each needs, warnings for those that widen access) and **Apply** |
 | State banner | Progress of a build, start or stop; why a sandbox is in error; a restart or rebuild that is required, with its button |
 | Overview | CPU and RAM of the last minute (CPU in percent of one core, like `top`; with a limit, the chart goes up to it and the limit is also shown as set, in percent of the computer), pinned apps (select one to open it), the main settings at a glance, the five last log lines |
 | Apps | The apps: order (↑ ↓), interface type (select it to change), pinned, desktop menu entry, **Open**, Remove; a banner when an app requests a capability that is off, with a button to turn it on. **Found in the sandbox**: the installed apps, added in one click. **Background services**: each instance with its state, Start / Restart, Stop, **Attach** (in a terminal) and "At start" |
-| Security & capabilities | The trust level (Work or Untrusted: a preset), seccomp, isolated user ID, fresh home at each start, the firewall's state; **Resources**: RAM (GB), CPU (% of the computer) and processes, with their own **Save limits** (a running sandbox takes them at once when it can; a RAM limit below what the sandbox uses now asks first); the capabilities with the apps that request them: Wayland, clipboard (Shared, Off), GPU, keyring (Off, Unlocked automatically, Ask at each start, and Keep across starts with a fresh home), KVM, X11 (Off, Isolated, Host) |
+| Security & capabilities | The trust level (Work or Untrusted: a preset), seccomp, nested namespaces, isolated user ID, fresh home at each start, the firewall's state; **Resources**: RAM (GB), CPU (% of the computer) and processes, with their own **Save limits** (a running sandbox takes them at once when it can; a RAM limit below what the sandbox uses now asks first); the capabilities with the apps that request them: Wayland, clipboard (Shared, Off), GPU, keyring (Off, Unlocked automatically, Ask at each start, and Keep across starts with a fresh home), KVM, X11 (Off, Isolated, Host) |
 | Packages | Tabs: **Installed** (each package with its source, where it installs, its status in the running sandbox, Update and Remove), **Add package** (source, name, version), **Add apt repository** (name, URL, suite, components, key URL, required fingerprint; the repositories with Remove), **Sources** (built-in and custom, scope, number of packages). **Update home packages** and **Rebuild and update the image** |
 | Image & setup | The base image (Debian 13 or 12, Ubuntu 24.04, Fedora 42, Arch Linux, or any image), the setup script's build and first-start parts (edited with `cardea edit`), the failure policy, **Rebuild image** and **Rebuild and update** |
 | Shared folders | The shared folders: path on your computer, path in the sandbox, access (select it to switch between read-only and read-write), found or missing, Remove. **+ Add folder…** opens a card: the folder on your computer (`~/` allowed), where it appears (`/work/<name>`, the same path, or another path), its access. Below, the protected paths: select one to remove it, type a name and **+ Add** |
@@ -62,7 +63,7 @@ steps, everything works from the keyboard.
 | 4 · Trust | Work or Untrusted (a preset: everything stays editable) |
 | 5 · Folders | Optional shared folders (read-only by default when Untrusted) |
 | 6 · Setup script | Optional extra commands, at build (root) and at first start (you), after the profile's own |
-| 7 · Summary | Everything chosen; **Create** |
+| 7 · Summary | Everything chosen; **Create**, which turns at once into a disabled **Creating…** until the daemon answers. A refused create (a name already taken, a home used by another sandbox…) shows why here, and **Create** can be clicked again |
 | 8 · Build | The build's progress and last log lines; **Open the sandbox** |
 
 ## Profiles and settings
@@ -70,9 +71,9 @@ steps, everything works from the keyboard.
 | Page | Content |
 |---|---|
 | Profiles | Built-in profiles and yours: base image, packages, apps, the sandboxes made from it; **Create sandbox**, **View**, **Delete** (yours) |
-| A profile | What it asks for, the items that widen access marked `!` (setup script and custom sources in full, capabilities, a loosened firewall, apt repositories, the Work trust level, a base image outside the standard list); **Export to this file** |
-| Import a profile | A file path and **Read**: the same review, then **Import** |
-| Settings | Tray icon at login; sandboxes started at login; location for new sandboxes and each sandbox's folder and size; tool theme; terminal command; the requirements check with **Copy report** |
+| A profile | What it asks for, the items that widen access marked `!` (setup script and custom sources in full, capabilities, a loosened firewall, apt repositories, the Work trust level, a base image outside the standard list); **Save as…** (your desktop's own file window) or a typed path and **Export to this file** |
+| Import a profile | **Choose a file…** opens your desktop's own file window (in Downloads, `.json` files), or type a path and **Read**: the same review, then **Import**. A profile with the id of one of yours shows a line saying so (and which sandboxes are made from it), and **Replace** instead: those sandboxes then show **Review…** to take its changes. Without a desktop portal, the button says so and the typed path still works |
+| Settings | Tray icon at login; sandboxes started at login; location for new sandboxes (typed, or **Choose a folder…** in your desktop's file window) and each sandbox's folder and size; tool theme; terminal command; the requirements check with **Copy report** |
 
 ## Stopping and deleting
 

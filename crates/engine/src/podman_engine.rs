@@ -83,8 +83,20 @@ impl PodmanEngine {
     }
 
     /// Runs a command as root in a container and collects its output: (exit code, stdout, stderr).
+    /// A short command in a sidecar (`nft`, `cat`), as root. It never waits long: a Podman that does not answer
+    /// (its database locked by another operation) fails the caller, which fails closed, rather than hang it.
     async fn run_in(&self, container: &str, cmd: &[&str]) -> Result<(i32, String, String), String> {
-        let (code, out, err) = self.run_as(container, "0:0", cmd, &[], None).await?;
+        let (code, out, err) = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.run_as(container, "0:0", cmd, &[], None),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Podman did not run `{}` in {container} within 60 s",
+                cmd.join(" ")
+            )
+        })??;
         Ok((code, String::from_utf8_lossy(&out).into_owned(), err))
     }
 
@@ -661,6 +673,9 @@ impl Engine for PodmanEngine {
             if let Some(home) = &home {
                 files::create_dir(home, files::PRIVATE_DIR)
                     .map_err(|e| format!("cannot create the home {}: {e}", home.display()))?;
+                if c.security.isolated_uid && c.home.path.is_some() {
+                    not_taken_over(home)?;
+                }
                 self.home_in_use(&c.id, home).await?;
             }
             let state = sb.folder.join("state");
@@ -694,7 +709,21 @@ impl Engine for PodmanEngine {
                     progress.log(format!("Warning: {w}"));
                 }
             }
+            let seccomp = if c.security.seccomp && !c.security.nested_namespaces {
+                Some(hardened_seccomp(&state)?)
+            } else {
+                None
+            };
+            let gtk_settings = state.join("gtk-settings.ini");
+            files::write_file(
+                &gtk_settings,
+                apps::gtk_settings(&apps::gtk_layout(host_gtk_ini().as_deref())).as_bytes(),
+                files::PUBLIC_FILE,
+            )
+            .map_err(|e| format!("cannot write {}: {e}", gtk_settings.display()))?;
             let host = Host {
+                gtk_settings: Some(gtk_settings),
+                seccomp,
                 ids: self.ids,
                 home,
                 machine_id,
@@ -1116,6 +1145,81 @@ fn build_step(line: &str) -> Option<(u32, u32)> {
         .0
         .split_once('/')?;
     Some((n.parse().ok()?, m.parse().ok()?))
+}
+
+/// The host's own GTK 3 settings (`$XDG_CONFIG_HOME/gtk-3.0/settings.ini`), where KDE writes its title bar
+/// buttons; read again at each start.
+fn host_gtk_ini() -> Option<String> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let text = std::fs::read(config.join("gtk-3.0/settings.ini")).ok()?;
+    (text.len() <= 64 * 1024).then(|| String::from_utf8_lossy(&text).into_owned())
+}
+
+/// An isolated user ID takes its home over (Podman's `U` option gives every file to the sandbox's IDs). A chosen
+/// home folder that still holds the user's own files is refused rather than taken: an empty folder, or one
+/// already given to the sandbox by an earlier start, is fine.
+fn not_taken_over(home: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(home)
+        .map_err(|e| format!("cannot read the home {}: {e}", home.display()))?
+        .uid();
+    let empty = std::fs::read_dir(home)
+        .map_err(|e| format!("cannot read the home {}: {e}", home.display()))?
+        .next()
+        .is_none();
+    if owner == rustix::process::getuid().as_raw() && !empty {
+        return Err(format!(
+            "the home {} holds your own files: an isolated user ID would take them over. Choose an empty \
+             folder, or turn off the isolated user ID",
+            home.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The host's Podman default seccomp profiles, in the order Podman reads them.
+const DEFAULT_SECCOMP: &[&str] = &[
+    "/etc/containers/seccomp.json",
+    "/usr/share/containers/seccomp.json",
+];
+
+/// Writes `state/seccomp.json`, the default profile hardened for a sandbox without nested namespaces (R6).
+/// No default profile on this computer: the start fails rather than run without the denials.
+fn hardened_seccomp(state: &Path) -> Result<PathBuf, String> {
+    let (from, text) = DEFAULT_SECCOMP
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok().map(|t| (*p, t)))
+        .ok_or_else(|| {
+            format!(
+                "no default seccomp profile ({}): install containers-common, or turn on nested namespaces",
+                DEFAULT_SECCOMP.join(", ")
+            )
+        })?;
+    let profile = cardea_core::seccomp::harden(&text).map_err(|e| format!("{from}: {e}"))?;
+    let out = state.join("seccomp.json");
+    files::write_file(&out, profile.as_bytes(), files::PRIVATE_FILE)
+        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn a_user_folder_is_not_taken_over() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(not_taken_over(t.path()), Ok(()));
+        std::fs::write(t.path().join("notes.txt"), "mine").unwrap();
+        assert!(
+            not_taken_over(t.path())
+                .unwrap_err()
+                .contains("your own files")
+        );
+    }
 }
 
 fn random_hex() -> Result<String, String> {

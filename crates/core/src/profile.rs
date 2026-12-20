@@ -70,6 +70,8 @@ pub fn review(c: &Config) -> Vec<Item> {
     }
     if !c.security.seccomp {
         wide.push("system call filter off".into());
+    } else if c.trust == Trust::Untrusted && c.security.nested_namespaces {
+        wide.push("nested namespaces".into());
     }
     if caps.x11 == X11::Host {
         wide.push("your X server (host X11)".into());
@@ -212,6 +214,7 @@ mod tests {
                 "Setup script",
                 "Capabilities",
                 "Network",
+                "Third-party apt repository",
                 "Third-party apt repository",
                 "Trust"
             ]

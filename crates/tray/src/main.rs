@@ -418,7 +418,20 @@ impl Conn {
         .await?;
         match c.next().await? {
             Incoming::Response(Response::Ok { .. }) => Ok(c),
-            Incoming::Response(Response::Err { error, .. }) => Err(error.message),
+            Incoming::Response(Response::Err { error, .. }) => {
+                match cardea_proto::daemon_protocol(&error.message) {
+                    // After an upgrade: an older daemon is restarted; the next attempt reaches the new one.
+                    Some(v) if v < PROTOCOL_VERSION => {
+                        tokio::task::spawn_blocking(cardea_daemon::restart_unit)
+                            .await
+                            .ok();
+                        Err(error.message)
+                    }
+                    // This tray is the older one: its new version takes its place.
+                    Some(v) if v > PROTOCOL_VERSION => Err(cardea_daemon::reexec()),
+                    _ => Err(error.message),
+                }
+            }
             Incoming::Event { .. } => Err("unexpected event".into()),
         }
     }
@@ -526,6 +539,8 @@ async fn session(
                         if let Some(Then::Action(sid)) = id.and_then(|id| pending.remove(&id)) {
                             let note = if error.code == ErrorCode::PasswordRequired {
                                 model::password_note(&world, &sid)
+                            } else if sid.is_empty() {
+                                Note { title: "Cardea".into(), body: error.message, actions: Vec::new() }
                             } else {
                                 Note { title: "Cardea".into(), body: error.message, actions: vec![("Details".into(), Act::Details(sid))] }
                             };

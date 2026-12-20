@@ -6,6 +6,7 @@ use crate::model::{Blocked, Clipboard, Config, KeyringMode, Limits, Trust};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preset {
     pub isolated_uid: bool,
+    pub nested_namespaces: bool,
     pub disposable_home: bool,
     pub blocked: Blocked,
     pub keyring: KeyringMode,
@@ -18,6 +19,7 @@ impl Trust {
         match self {
             Trust::Work => Preset {
                 isolated_uid: false,
+                nested_namespaces: true,
                 disposable_home: false,
                 blocked: Blocked::Reject,
                 keyring: KeyringMode::Auto,
@@ -26,6 +28,7 @@ impl Trust {
             },
             Trust::Untrusted => Preset {
                 isolated_uid: true,
+                nested_namespaces: false,
                 disposable_home: true,
                 blocked: Blocked::Drop,
                 keyring: KeyringMode::Off,
@@ -47,6 +50,7 @@ impl Config {
         let p = trust.preset();
         self.trust = trust;
         self.security.isolated_uid = p.isolated_uid;
+        self.security.nested_namespaces = p.nested_namespaces;
         self.home.disposable = p.disposable_home;
         self.firewall.blocked = p.blocked;
         self.capabilities.keyring.mode = p.keyring;
@@ -64,6 +68,8 @@ mod tests {
     fn untrusted_preset() {
         let c = Config::defaults(Trust::Untrusted);
         assert!(c.security.isolated_uid);
+        assert!(!c.security.nested_namespaces);
+        assert!(Config::defaults(Trust::Work).security.nested_namespaces);
         assert!(c.home.disposable);
         assert_eq!(c.firewall.blocked, Blocked::Drop);
         assert_eq!(c.capabilities.keyring.mode, KeyringMode::Off);

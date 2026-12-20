@@ -188,6 +188,8 @@ mod tests {
                 "cargo-audit",
                 "cargo-deny",
                 "graphifyy",
+                "uv",
+                "freecad-mcp",
                 "codeburn"
             ]
         );

@@ -3,6 +3,7 @@
 
 pub mod daemon;
 pub mod doctor;
+pub mod host_paths;
 pub mod menu;
 pub mod paths;
 pub mod server;
@@ -66,6 +67,35 @@ fn in_cardea_unit(cgroup: &str) -> bool {
     cgroup
         .lines()
         .any(|l| l.rsplit('/').next() == Some("cardea.service"))
+}
+
+/// After an upgrade, a daemon older than its clients may still run: `systemctl --user restart cardea.service`
+/// starts the new one (running sandboxes and their windows keep running). False when there is no such unit.
+pub fn restart_unit() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "--quiet", "restart", "cardea.service"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A client older than the daemon (still running after an upgrade): runs this program's new binary in its place,
+/// with the same arguments. Returns only on failure.
+pub fn reexec() -> String {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::fs::read_link("/proc/self/exe") {
+        Ok(p) => p,
+        Err(e) => return e.to_string(),
+    };
+    // The replaced binary: its link reads "<path> (deleted)".
+    let path = exe.to_string_lossy();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path).to_owned();
+    std::process::Command::new(&path)
+        .args(std::env::args_os().skip(1))
+        .exec()
+        .to_string()
 }
 
 /// `systemctl --user start cardea.service`; false when there is no such unit or no user manager.

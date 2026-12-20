@@ -9,7 +9,7 @@ Use it for an AI coding agent, a CAD tool, a browser for untrusted sites, or an 
 - **Manager window** (`cardea-gui`), **tray icon** (`cardea-tray`) and **command line** (`cardea`), all driven by
   one background daemon.
 - **Profiles**: declarative JSON recipes (base image, packages, apps, services, capabilities, firewall), shareable
-  and free of host paths or secrets.
+  and free of host paths or secrets. A sandbox takes the later changes of its profile without being recreated.
 - **Trust levels** that set safe defaults; risky settings stay visible as warnings.
 - **Per-sandbox firewall**, on by default; the app never starts before the rules are applied.
 - **Shared folders** with protected paths, **links** that open in the right place, a **Wayland filter** and
@@ -23,8 +23,8 @@ Use it for an AI coding agent, a CAD tool, a browser for untrusted sites, or an 
 
    | System | Command |
    |---|---|
-   | Debian 13 or later | `sudo apt install ./cardea_1.1.0_amd64.deb` |
-   | Fedora 41 or later | `sudo dnf install ./cardea-1.1.0-1.x86_64.rpm` |
+   | Debian 13 or later | `sudo apt install ./cardea_1.2.0_amd64.deb` |
+   | Fedora 41 or later | `sudo dnf install ./cardea-1.2.0-1.x86_64.rpm` |
 
 2. **Log out and back in** once: the daemon and Podman's socket then start with your session.
 3. **Check** the computer: `cardea doctor` says what is missing and how to fix it.
@@ -88,7 +88,7 @@ Formatting, clippy (warnings are errors) and tests: it must pass before every co
 | `scripts/install-dev.sh` | Installs this checkout for your user (`~/.local/bin`, user unit, menu entry) |
 | `scripts/build-deb.sh` | `dist/cardea_<version>_<arch>.deb` (needs `dpkg-deb`) |
 | `scripts/build-rpm.sh` | `dist/cardea-<version>-1.<arch>.rpm` (needs `cargo-generate-rpm`) |
-| `scripts/selftest.sh` | End-to-end test on a real install; writes a Markdown report |
+| `scripts/selftest.sh` | End-to-end test on a real install; writes a Markdown report (`--list`, `--only STEPS`) |
 
 Rules the code keeps: only the daemon talks to Podman; neither its socket nor Podman's is ever visible in a
 sandbox; configuration is JSON validated by the daemon, never executed; no code path is specific to one app.

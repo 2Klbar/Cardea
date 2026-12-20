@@ -20,12 +20,13 @@ pub fn launch(c: &Config, app: &App, args: &[String]) -> Launch {
     let mut argv: Vec<String> = app.exec.iter().take(1).cloned().collect();
     match app.toolkit {
         Toolkit::Qt => env.push("QT_QPA_PLATFORM=wayland".into()),
-        Toolkit::Gtk => {
-            env.push("GDK_BACKEND=wayland".into());
-            env.push("GTK_DECORATION_LAYOUT=:minimize,maximize,close".into());
-        }
+        Toolkit::Gtk => env.push("GDK_BACKEND=wayland".into()),
         Toolkit::Electron => {
             argv.push("--ozone-platform=wayland".into());
+            // A framed window asks the compositor for its title bar (xdg-decoration), else draws its own.
+            argv.push("--enable-features=WaylandWindowDecorations".into());
+            // Chromium's own sandbox does not start in a container, even with nested namespaces on (its zygote
+            // exits: self-test 2026-12-19); the container is the boundary.
             argv.push("--no-sandbox".into());
             if c.capabilities.keyring.mode != KeyringMode::Off {
                 argv.push("--password-store=gnome-libsecret".into());
@@ -44,6 +45,38 @@ pub fn launch(c: &Config, app: &App, args: &[String]) -> Launch {
     argv.extend(args.iter().cloned());
     env.extend(app.env.iter().map(|(k, v)| format!("{k}={v}")));
     Launch { argv, env }
+}
+
+/// The title bar buttons of GTK's own bars when the host says nothing usable: GNOME's order, with every button.
+pub const DEFAULT_GTK_LAYOUT: &str = ":minimize,maximize,close";
+
+/// The `gtk-decoration-layout` of the host's GTK `settings.ini` (KDE fills it from its own title bar settings),
+/// kept only when it is plain button names: at most 64 characters of `a-z`, `,` and `:`. Otherwise the default.
+pub fn gtk_layout(host_ini: Option<&str>) -> String {
+    let mut group = "";
+    for line in host_ini.unwrap_or_default().lines().map(str::trim) {
+        if let Some(g) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            group = g;
+        } else if group == "Settings"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "gtk-decoration-layout"
+        {
+            let value = value.trim();
+            let plain = value
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == ',' || c == ':');
+            if !value.is_empty() && value.len() <= 64 && plain {
+                return value.to_owned();
+            }
+        }
+    }
+    DEFAULT_GTK_LAYOUT.to_owned()
+}
+
+/// The sandbox's system-wide GTK settings (mounted read-only at `/etc/xdg/gtk-{3,4}.0/settings.ini`): only the
+/// button layout, so a choice made inside the sandbox still wins.
+pub fn gtk_settings(layout: &str) -> String {
+    format!("[Settings]\ngtk-decoration-layout={layout}\n")
 }
 
 /// "Test on Wayland": the app once, with no X server and every toolkit told to use Wayland.
@@ -263,6 +296,60 @@ pub fn menu_file(sandbox: &str, app: &str) -> String {
 }
 
 /// The host menu entry of an app: "App (Sandbox)", launched by `cardea app <id> <app>`.
+/// The names a window of `app` may send as its Wayland app ID, lower case: its `wm_class`, the file name of its
+/// program, its id. Written in its menu entry (`X-Cardea-Match`) for the Wayland filter.
+pub fn match_names(app: &App) -> Vec<String> {
+    let program = app
+        .exec
+        .first()
+        .map(|p| p.rsplit('/').next().unwrap_or_default().to_owned());
+    let mut out: Vec<String> = Vec::new();
+    for n in [app.wm_class.clone(), program, Some(app.id.clone())]
+        .into_iter()
+        .flatten()
+    {
+        let n: String = n
+            .chars()
+            .filter(|c| !c.is_control() && *c != ';')
+            .collect::<String>()
+            .to_lowercase();
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The sandbox's fallback entry: every window that matches none of its apps takes it, so no window shows Cardea's
+/// own icon. Ids have no `.`, so no app entry (`cardea-<sandbox>-<app>`) of any sandbox can be named like it.
+pub fn fallback_file(sandbox: &str) -> String {
+    format!("cardea-{sandbox}.sandbox.desktop")
+}
+
+/// The fallback entry's text: the sandbox's name and icon, hidden from the menu, opening the sandbox in the
+/// manager (`cardea-gui` next to `cardea`).
+pub fn fallback_entry(c: &Config, cardea: &Path, icon: Option<&Path>) -> String {
+    let clean = |s: &str| s.chars().filter(|ch| !ch.is_control()).collect::<String>();
+    let gui = cardea.with_file_name("cardea-gui");
+    let quoted = clean(&gui.display().to_string())
+        .replace('\\', "\\\\\\\\")
+        .replace('"', "\\\\\"");
+    let stem = fallback_file(&c.id);
+    let stem = stem.trim_end_matches(".desktop");
+    let mut out = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nComment=A window of the sandbox {}\nExec=\"{quoted}\" --sandbox {}\n\
+         NoDisplay=true\nX-Cardea-Sandbox={}\nStartupWMClass={stem}\n",
+        clean(&c.name),
+        clean(&c.name),
+        c.id,
+        c.id
+    );
+    if let Some(i) = icon {
+        out += &format!("Icon={}\n", clean(&i.display().to_string()));
+    }
+    out
+}
+
 pub fn menu_entry(c: &Config, app: &App, cardea: &Path, icon: Option<&Path>) -> String {
     let clean = |s: &str| s.chars().filter(|ch| !ch.is_control()).collect::<String>();
     let quoted = clean(&cardea.display().to_string())
@@ -302,6 +389,7 @@ pub fn menu_entry(c: &Config, app: &App, cardea: &Path, icon: Option<&Path>) -> 
     if let Some(w) = &app.wm_class {
         out += &format!("StartupWMClass={}\n", clean(w));
     }
+    out += &format!("X-Cardea-Match={};\n", match_names(app).join(";"));
     out
 }
 
@@ -349,6 +437,7 @@ mod tests {
             [
                 "claude-desktop",
                 "--ozone-platform=wayland",
+                "--enable-features=WaylandWindowDecorations",
                 "--no-sandbox",
                 "--disable-gpu",
                 "--x",
@@ -364,6 +453,7 @@ mod tests {
             [
                 "e",
                 "--ozone-platform=wayland",
+                "--enable-features=WaylandWindowDecorations",
                 "--no-sandbox",
                 "--password-store=gnome-libsecret",
                 "--force-dark-mode"
@@ -373,6 +463,30 @@ mod tests {
         qt.env.insert("A".into(), "1".into());
         assert_eq!(launch(&c, &qt, &[]).env, ["QT_QPA_PLATFORM=wayland", "A=1"]);
         assert!(test_wayland(&qt, &[]).env.contains(&"DISPLAY=".to_owned()));
+        // GTK's buttons come from the mounted settings, not from a variable GTK does not read.
+        let gtk = launch(&c, &app(Toolkit::Gtk, &["gedit"]), &[]);
+        assert_eq!(gtk.env, ["GDK_BACKEND=wayland"]);
+    }
+
+    #[test]
+    fn gtk_button_layout_from_the_host() {
+        let kde = "[Settings]\ngtk-theme-name=Breeze\ngtk-decoration-layout=icon:minimize,maximize,close\n";
+        assert_eq!(gtk_layout(Some(kde)), "icon:minimize,maximize,close");
+        for bad in [
+            "[Settings]\ngtk-theme-name=Breeze\n",
+            "[Other]\ngtk-decoration-layout=close:\n",
+            "[Settings]\ngtk-decoration-layout=rm -rf\n",
+            "[Settings]\ngtk-decoration-layout=close;minimize\n",
+            "[Settings]\ngtk-decoration-layout=\n",
+            &format!("[Settings]\ngtk-decoration-layout={}\n", "a".repeat(65)),
+        ] {
+            assert_eq!(gtk_layout(Some(bad)), DEFAULT_GTK_LAYOUT, "{bad}");
+        }
+        assert_eq!(gtk_layout(None), DEFAULT_GTK_LAYOUT);
+        assert_eq!(
+            gtk_settings("close:"),
+            "[Settings]\ngtk-decoration-layout=close:\n"
+        );
     }
 
     #[test]
@@ -462,9 +576,39 @@ mod tests {
         assert_eq!(
             e,
             "[Desktop Entry]\nType=Application\nName=FreeCAD (My Box)\nExec=\"/home/me/.local/bin/cardea\" app box a\n\
-             X-Cardea-Sandbox=box\nIcon=/i/box-a.png\nStartupWMClass=FreeCAD\n"
+             X-Cardea-Sandbox=box\nIcon=/i/box-a.png\nStartupWMClass=FreeCAD\nX-Cardea-Match=freecad;a;\n"
         );
         assert_eq!(menu_file("box", "a"), "cardea-box-a.desktop");
+    }
+
+    /// The names a window may send, and the fallback entry no app entry can be named like.
+    #[test]
+    fn match_names_and_fallback_entry() {
+        let mut a = app(Toolkit::Electron, &["/opt/Claude/claude-desktop"]);
+        a.id = "claude-desktop".into();
+        assert_eq!(match_names(&a), ["claude-desktop"]);
+        a.wm_class = Some("Claude".into());
+        assert_eq!(match_names(&a), ["claude", "claude-desktop"]);
+        let mut c = builtin::profile("empty").unwrap();
+        c.id = "box".into();
+        c.name = "My Box".into();
+        let e = fallback_entry(
+            &c,
+            Path::new("/usr/bin/cardea"),
+            Some(Path::new("/i/s.png")),
+        );
+        assert!(
+            e.contains("Exec=\"/usr/bin/cardea-gui\" --sandbox box\n"),
+            "{e}"
+        );
+        assert!(
+            e.contains("NoDisplay=true\nX-Cardea-Sandbox=box\nStartupWMClass=cardea-box.sandbox\n")
+        );
+        assert!(e.ends_with("Icon=/i/s.png\n"));
+        // Ids have no `.`: no app entry of any sandbox is named like a fallback entry.
+        assert_eq!(fallback_file("a-x"), "cardea-a-x.sandbox.desktop");
+        assert!(crate::validate::id("x.sandbox").is_err());
+        assert_ne!(menu_file("a", "x--sandbox"), fallback_file("a-x"));
     }
 
     #[test]

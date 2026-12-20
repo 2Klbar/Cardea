@@ -26,6 +26,23 @@ pub struct Client {
 
 impl Client {
     pub fn connect(paths: &Paths) -> Result<Client, String> {
+        match Client::connect_once(paths) {
+            // After an upgrade the old daemon may still run: start the new one, once.
+            Err(e) if cardea_proto::daemon_protocol(&e).is_some_and(|v| v < PROTOCOL_VERSION) => {
+                eprintln!(
+                    "An older Cardea daemon was still running: restarting it (sandboxes keep running)."
+                );
+                if !cardea_daemon::restart_unit() {
+                    return Err(format!("{e}: systemctl --user restart cardea"));
+                }
+                wait_for(&paths.socket())?;
+                Client::connect_once(paths)
+            }
+            r => r,
+        }
+    }
+
+    fn connect_once(paths: &Paths) -> Result<Client, String> {
         let socket = paths.socket();
         let stream = match UnixStream::connect(&socket) {
             Ok(s) => s,

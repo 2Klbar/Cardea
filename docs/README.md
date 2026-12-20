@@ -4,7 +4,7 @@ Cardea creates, runs and manages isolated desktop sandboxes on Linux. Each sandb
 environment built from a profile, with its own home, its own network firewall and only the access to your
 desktop that you grant it.
 
-These pages describe Cardea 1.0. Start with [Installation](install.md).
+These pages describe Cardea 1.2. Start with [Installation](install.md).
 
 | Page | Content |
 |---|---|
@@ -18,5 +18,6 @@ These pages describe Cardea 1.0. Start with [Installation](install.md).
 | [Network firewall](network.md) | Zones, allowlists and blocklists, rejected or dropped traffic, warnings |
 | [Links](links.md) | Links that open in a sandbox's app, and links a sandbox sends to your browser |
 | [Desktop compatibility](desktop-compatibility.md) | Wayland and X11 sessions, supported desktops, running X11 apps safely |
+| [The Claude profile](claude-profile.md) | FreeCAD with Claude, Google Chrome and Claude in Chrome in the Claude profile |
 | [Security model](security.md) | What a sandbox protects you from, and what it does not |
 | [Architecture](architecture.md) | For contributors: crates, processes, protocol, engine, files on disk |

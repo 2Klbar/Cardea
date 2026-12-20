@@ -2,12 +2,12 @@
 
 ## Package
 
-Cardea 1.0 ships as two packages, for amd64 (x86_64):
+Cardea ships as two packages, for amd64 (x86_64):
 
 | Package | For | Install with |
 |---|---|---|
-| `cardea_1.1.0_amd64.deb` | Debian 13 (trixie) and later | `sudo apt install ./cardea_1.1.0_amd64.deb` |
-| `cardea-1.1.0-1.x86_64.rpm` | Fedora 41 and later | `sudo dnf install ./cardea-1.1.0-1.x86_64.rpm` |
+| `cardea_1.2.0_amd64.deb` | Debian 13 (trixie) and later | `sudo apt install ./cardea_1.2.0_amd64.deb` |
+| `cardea-1.2.0-1.x86_64.rpm` | Fedora 41 and later | `sudo dnf install ./cardea-1.2.0-1.x86_64.rpm` |
 
 The package manager installs what Cardea needs (Podman, `passt`, `catatonit`, the sub-UID tools). The package
 then enables, for every user, Podman's API socket (`podman.socket`) and the Cardea daemon (`cardea.service`); both start with the next
@@ -44,19 +44,45 @@ users. `cardea doctor` shows the command to add them when they are missing.
 
 ## Checking an installation
 
-`/usr/share/cardea/selftest.sh` checks that sandboxes work on this computer. It builds two throw-away sandboxes
-(`selftest-a-<run>`, `selftest-b-<run>`, where `<run>` is a random id of this run), checks isolation, private files,
-the home, shared folders, the firewall, resource limits, failure handling, apps, services, packages, the keyring
-and the tray, deletes what it made (only that: your own sandboxes, profiles and containers are never touched) and
-writes a report (`cardea-selftest-<date>.md`, your
-home path shown as `~`). The report is rewritten after each check, so a run that crashes or is stopped still
-leaves one, marked incomplete. It takes 10 to 20 minutes; `--quick` skips the image rebuilds, `--claude` also builds a
-full Claude sandbox (much longer), `--keep` keeps what the run made.
+`/usr/share/cardea/selftest.sh` checks that sandboxes work on this computer. It creates throw-away sandboxes and
+profiles, all named `selftest-…-<run>` (`<run>` is a random id of this run), and checks configuration files and
+profiles, isolation, private files, the home, shared folders, configuration changes, the firewall, resource limits,
+failure handling, a daemon restart and start at login, apps and menu entries, packages, services, the keyring, the
+GPU, isolated X11 apps, an Untrusted sandbox, the tray and the manager window, links, and updates from a profile.
+Then it deletes what it made (only that: your own sandboxes, profiles and containers are never touched, whatever
+their names) and writes a report (`cardea-selftest-<date>.md`, your home path shown as `~`). The report is rewritten
+after each check, so a run that crashes or is stopped still leaves one, marked incomplete.
+
+It takes 20 to 40 minutes; `--claude` adds 15 to 30 minutes and a large download. It needs `podman`, `python3`,
+`iproute2` and `util-linux`, and a session opened after Cardea was installed (log out and back in once). While it
+runs, the link checks open one tab of `https://example.com/?cardea-selftest` in your default browser and show the
+link window a few seconds, and the manager window opens and closes.
+
+| Option | Effect |
+|---|---|
+| `--quick` | Skips the image rebuilds (steps 12 and 13) |
+| `--claude` | Also builds a full Claude sandbox (step 16, much longer) |
+| `--claude-profile <file>` | The Claude profile to test (implies `--claude`); by default the repository's copy in a checkout, else the one installed in `/usr/share/cardea/profiles/` |
+| `--keep` | Keeps what the run made, to look at it |
+| `-o FILE` | Writes the report to `FILE` |
+| `--list` | Lists the numbered steps and what each needs, then exits |
+| `--only STEPS` | Runs only these steps: numbers, commas and ranges (`11`, `3,7-9`) |
+| `-h`, `--help` | Shows the options |
+
+With `--only`, the steps a chosen step needs run first: step 0 (installation) always, step 2 (the Work sandbox)
+for steps 3 to 13, 15 and 18, step 14 (the Untrusted sandbox) for step 18; `--only 16` implies `--claude`. An
+unknown or malformed selection is refused before anything is created. The report starts with the steps that ran,
+for example "Partial run: steps 0, 2, 11"; steps not selected are not counted as passed or skipped. Cleanup always
+runs.
 
 ## Upgrading
 
-Install the new package the same way, then restart the daemon: `systemctl --user restart cardea`. Running
-sandboxes and their windows keep running across the restart.
+Install the new package the same way. Running sandboxes and their windows keep running.
+
+| What still runs the old version | What happens |
+|---|---|
+| The daemon | The first `cardea` command, the manager or the tray of the new version restarts it (`systemctl --user restart cardea` does the same) |
+| The tray, an open manager window | Each starts its new version by itself when it meets the new daemon (from 1.2 on); after an upgrade from 1.1, quit and reopen them once |
 
 ## Removing
 

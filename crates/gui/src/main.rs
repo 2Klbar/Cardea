@@ -5,6 +5,7 @@ mod conn;
 mod focus;
 mod instance;
 mod linkwin;
+mod pick;
 mod style;
 mod ui;
 

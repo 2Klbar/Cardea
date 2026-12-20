@@ -4,7 +4,8 @@
 # The maintainer field comes from $DEB_MAINTAINER ("Name <email>").
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+# A pre-release (1.2.0-rc1) sorts before its release in Debian with a `~` (1.2.0~rc1).
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr '-' '~')
 arch=$(dpkg --print-architecture)
 cargo build --release --bins
 root=target/deb/root

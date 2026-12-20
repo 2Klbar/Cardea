@@ -3,6 +3,8 @@
 # Needs cargo and cargo-generate-rpm (`cargo install cargo-generate-rpm`); no rpmbuild.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A pre-release (1.2.0-rc1) sorts before its release in rpm with a `~` (1.2.0~rc1).
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1 | tr '-' '~')
 cargo build --release --bins
 stage=$PWD/target/rpm
 rm -rf "$stage"
@@ -22,6 +24,7 @@ asset "$PWD/scripts/selftest.sh" /usr/share/cardea/selftest.sh 755
 for p in profiles/*.json; do asset "$PWD/$p" "/usr/share/cardea/$p" 644; done
 cat > "$stage/rpm.toml" <<TOML
 name = "cardea"
+version = "$version"
 release = "1"
 summary = "Isolated desktop sandboxes on rootless Podman"
 url = "https://github.com/2Klbar/Cardea"

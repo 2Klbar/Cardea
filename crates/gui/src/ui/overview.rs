@@ -85,6 +85,33 @@ impl App {
         } else {
             right.push(apps.wrap())
         };
+        if let Some(d) = self
+            .profile_diffs
+            .get(&s.id)
+            .filter(|d| !d.changes.is_empty())
+        {
+            right = right.push(
+                self.banner(
+                    crate::style::Tone::Ac,
+                    row![
+                        small(format!(
+                            "The profile “{}” has {} change(s) for this sandbox.",
+                            d.profile_name,
+                            d.changes.len()
+                        ))
+                        .width(Length::Fill),
+                        self.btn(
+                            "ov:profile",
+                            "Review…",
+                            Kind::Normal,
+                            Some(crate::app::Message::ProfileReview(s.id.clone()))
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                ),
+            );
+        }
         right = right.push(heading("At a glance", style::H3));
         if let Some(c) = config {
             let network = if c.firewall.enabled {

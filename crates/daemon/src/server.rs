@@ -144,6 +144,38 @@ async fn next_event(sub: &mut Option<Sub>) -> Event {
     }
 }
 
+/// Requests that may take long (they walk folders, run commands in a sandbox, or wait for Podman) and that no
+/// later request of the same client depends on: each runs on its own, so a request sent after it (a create) is not
+/// held behind it. Their answers keep their ids; every other request is answered in order.
+fn runs_apart(m: &Method) -> bool {
+    matches!(
+        m,
+        Method::Disk { .. }
+            | Method::DetectApps { .. }
+            | Method::Services { .. }
+            | Method::Service { .. }
+            | Method::Packages { .. }
+            | Method::PackageAdd { .. }
+            | Method::PackageRemove { .. }
+            | Method::PackageUpdate { .. }
+            | Method::Doctor {}
+            | Method::Net { .. }
+            | Method::Links { .. }
+            | Method::Delete { .. }
+            | Method::ProfileDiff { .. }
+    )
+}
+
+fn response(id: u64, reply: Reply) -> Response {
+    match reply {
+        Ok(result) => Response::Ok { id, result },
+        Err(error) => Response::Err {
+            id: Some(id),
+            error,
+        },
+    }
+}
+
 async fn connection(stream: UnixStream, daemon: Arc<Daemon>, own_uid: u32) -> std::io::Result<()> {
     let peer = stream.peer_cred()?.uid();
     let (reader, mut writer) = stream.into_split();
@@ -151,6 +183,8 @@ async fn connection(stream: UnixStream, daemon: Arc<Daemon>, own_uid: u32) -> st
         let error = fail(ErrorCode::Forbidden, "this daemon only serves its own user");
         return send(&mut writer, &Response::Err { id: None, error }).await;
     }
+    // Shared with the requests that run apart: one whole line at a time.
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let mut lines = BufReader::new(reader).lines();
     let mut greeted = false;
     let mut sub: Option<Sub> = None;
@@ -165,10 +199,19 @@ async fn connection(stream: UnixStream, daemon: Arc<Daemon>, own_uid: u32) -> st
                     Ok(r) => r,
                     Err(e) => {
                         let error = fail(ErrorCode::BadRequest, format!("not a valid request: {e}"));
-                        send(&mut writer, &Response::Err { id: None, error }).await?;
+                        send(&mut *writer.lock().await, &Response::Err { id: None, error }).await?;
                         continue;
                     }
                 };
+                if greeted && runs_apart(&request.method) {
+                    let (daemon, writer) = (daemon.clone(), writer.clone());
+                    tokio::spawn(async move {
+                        let (reply, _) = daemon.handle(request.method).await;
+                        // A closed connection: the client left, nothing to tell.
+                        let _ = send(&mut *writer.lock().await, &response(request.id, reply)).await;
+                    });
+                    continue;
+                }
                 let reply: Reply = match request.method {
                     Method::Hello { version } if version == PROTOCOL_VERSION => {
                         greeted = true;
@@ -186,7 +229,7 @@ async fn connection(stream: UnixStream, daemon: Arc<Daemon>, own_uid: u32) -> st
                             Ok((result, started)) => {
                                 let result = serde_json::to_value(result).expect("serializable");
                                 let response = Response::Ok { id: request.id, result };
-                                send_fd(&writer, &response, started.stream.as_fd()).await?;
+                                send_fd(&*writer.lock().await, &response, started.stream.as_fd()).await?;
                                 // The client now holds the connection; this copy closes here.
                                 continue;
                             }
@@ -201,14 +244,10 @@ async fn connection(stream: UnixStream, daemon: Arc<Daemon>, own_uid: u32) -> st
                         reply
                     }
                 };
-                let response = match reply {
-                    Ok(result) => Response::Ok { id: request.id, result },
-                    Err(error) => Response::Err { id: Some(request.id), error },
-                };
-                send(&mut writer, &response).await?;
+                send(&mut *writer.lock().await, &response(request.id, reply)).await?;
             }
             event = next_event(&mut sub) => {
-                send(&mut writer, &Incoming::Event { event }).await?;
+                send(&mut *writer.lock().await, &Incoming::Event { event }).await?;
             }
         }
     }

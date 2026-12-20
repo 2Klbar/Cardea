@@ -42,6 +42,10 @@ pub enum Then {
     Created,
     Settings,
     Doctor,
+    /// What a sandbox's profile changed (an error means: nothing to compare).
+    ProfileDiff(String),
+    /// Profile changes applied: the comparison is made again.
+    ProfileApplied(String),
     Disk(String),
     /// A profile import, save or delete: back to the Profiles page.
     ProfilesChanged,
@@ -106,7 +110,24 @@ async fn session_inner(out: &mut mpsc::Sender<Out>) -> Result<(), String> {
         Incoming::Response(Response::Ok { result, .. }) => {
             serde_json::from_value(result).map_err(|e| format!("unexpected answer: {e}"))?
         }
-        Incoming::Response(Response::Err { error, .. }) => return Err(error.message),
+        Incoming::Response(Response::Err { error, .. }) => {
+            return Err(match cardea_proto::daemon_protocol(&error.message) {
+                // After an upgrade: an older daemon is restarted, the reconnection follows.
+                Some(v) if v < PROTOCOL_VERSION => {
+                    let restarted = tokio::task::spawn_blocking(cardea_daemon::restart_unit)
+                        .await
+                        .unwrap_or(false);
+                    if restarted {
+                        "restarting the older Cardea daemon".into()
+                    } else {
+                        error.message
+                    }
+                }
+                // This window is the older one: its new version takes its place.
+                Some(v) if v > PROTOCOL_VERSION => cardea_daemon::reexec(),
+                _ => error.message,
+            });
+        }
         Incoming::Event { .. } => return Err("unexpected event before hello".into()),
     };
     write(&mut writer, 1, Method::Subscribe {}).await?;

@@ -180,6 +180,83 @@ impl App {
                     ack.then_some("Turn on"),
                 )
             }
+            Dialog::ProfileUpdate { id, keys } => {
+                let Some(diff) = self.profile_diffs.get(id) else {
+                    return small("Loading…").into();
+                };
+                let mut list = column![].spacing(8);
+                if !diff.base_known {
+                    list = list.push(
+                        small(
+                            "This sandbox was made before profile updates: every difference is shown, none is \
+                             ticked. Tick what you want from the profile.",
+                        )
+                        .color(t.mu),
+                    );
+                }
+                for c in &diff.changes {
+                    let on = keys.contains(&c.key);
+                    let kind = match c.kind {
+                        cardea_core::profile_update::Kind::Added => "Added",
+                        cardea_core::profile_update::Kind::Removed => "Removed",
+                        cardea_core::profile_update::Kind::Changed => "Changed",
+                        cardea_core::profile_update::Kind::Conflict => "Changed on both sides",
+                    };
+                    let impact = match c.impact {
+                        cardea_core::impact::Impact::None | cardea_core::impact::Impact::Live => {
+                            "at once"
+                        }
+                        cardea_core::impact::Impact::Restart => "restart",
+                        cardea_core::impact::Impact::Rebuild => "rebuild",
+                    };
+                    let short = |v: &serde_json::Value| {
+                        let s = v.to_string();
+                        if s.chars().count() > 90 {
+                            format!("{}…", s.chars().take(90).collect::<String>())
+                        } else {
+                            s
+                        }
+                    };
+                    let mut detail =
+                        column![small(format!("{kind} · {impact}")).color(t.mu)].spacing(2);
+                    if !c.before.is_null() {
+                        detail =
+                            detail.push(small(format!("Now: {}", short(&c.before))).color(t.mu));
+                    }
+                    if !c.after.is_null() {
+                        detail =
+                            detail.push(small(format!("Profile: {}", short(&c.after))).color(t.mu));
+                    }
+                    if let Some(r) = &c.risk {
+                        detail = detail.push(small(format!("! Widens access: {r}")).color(t.err));
+                    }
+                    list = list.push(
+                        self.button(
+                            &format!("dlg:pu:{}", c.key),
+                            row![
+                                txt(if on { "☑" } else { "☐" }),
+                                column![small(c.key.clone()).font(bold()), detail].spacing(2)
+                            ]
+                            .spacing(8),
+                            Kind::Choice(on),
+                            Size::Small,
+                            Some(Message::ProfileTick(c.key.clone())),
+                        )
+                        .width(Length::Fill),
+                    );
+                }
+                let body = column![
+                    small("Settings made on this sandbox and its own (name, home, shared folders) are kept.")
+                        .color(t.mu),
+                    iced::widget::scrollable(list).height(Length::Fixed(340.0)),
+                ]
+                .spacing(10);
+                (
+                    format!("Changes of the profile “{}”", diff.profile_name),
+                    body.into(),
+                    (!keys.is_empty()).then_some("Apply"),
+                )
+            }
             Dialog::Password { pending, value } => {
                 let focused =
                     self.target(PASSWORD, crate::focus::Group::Main, None, Some(PASSWORD));
@@ -216,6 +293,7 @@ impl App {
                     Dialog::Delete { .. } => "Delete",
                     Dialog::Risk { .. } | Dialog::Change { .. } => "Turn on",
                     Dialog::Password { .. } => "Unlock",
+                    Dialog::ProfileUpdate { .. } => "Apply",
                 }),
                 Kind::DangerFill,
                 confirm.map(|_| Message::Confirm),

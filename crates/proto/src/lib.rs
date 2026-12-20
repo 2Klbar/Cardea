@@ -13,7 +13,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol version checked during the first exchange between a client and the daemon.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// The protocol the daemon speaks, read from its `version` error ("… the daemon speaks protocol N …"): after an
+/// upgrade, an older daemon or an older client may still be running.
+pub fn daemon_protocol(message: &str) -> Option<u32> {
+    message
+        .split("the daemon speaks protocol ")
+        .nth(1)?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -133,6 +145,16 @@ pub enum Method {
     },
     /// Checks Podman on the host. Result: `Vec<`[`Check`]`>`.
     Doctor {},
+    /// What the sandbox's profile changed since it was applied. Result: [`ProfileDiff`].
+    ProfileDiff {
+        id: String,
+    },
+    /// Applies these changes of [`ProfileDiff`] (their keys). Result: like `set_config`.
+    ProfileApply {
+        id: String,
+        keys: Vec<String>,
+    },
+
     /// Replaces the shared folders and, when given, the protected path names. Result: [`Saved`].
     SetFolders {
         id: String,
@@ -364,6 +386,16 @@ pub enum Event {
     },
 }
 
+/// The changes a sandbox's profile brings (`core::profile_update`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDiff {
+    pub profile: String,
+    pub profile_name: String,
+    /// The profile as last applied is known (sandboxes made before 1.2 have none: every change is unticked).
+    pub base_known: bool,
+    pub changes: Vec<cardea_core::profile_update::Change>,
+}
+
 /// One line of `cardea doctor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
@@ -526,6 +558,13 @@ pub enum Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_of_an_older_daemon() {
+        let m = "protocol 4 is not supported: the daemon speaks protocol 3; restart the daemon after an update";
+        assert_eq!(daemon_protocol(m), Some(3));
+        assert_eq!(daemon_protocol("send hello first"), None);
+    }
 
     #[test]
     fn wire_format() {

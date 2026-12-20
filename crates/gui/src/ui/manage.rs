@@ -377,16 +377,21 @@ impl App {
                 profile.is_some().then_some(Message::WizStep(w.step + 1)),
             ));
         } else if w.step == 7 {
+            if w.creating {
+                nav = nav.push(small("Asking the daemon to create the sandbox…").color(self.t.mu));
+            }
             nav = nav.push(self.btn(
                 "wiz:create",
-                "Create",
+                if w.creating { "Creating…" } else { "Create" },
                 Kind::Primary,
-                Some(Message::WizCreate),
+                (!w.creating).then_some(Message::WizCreate),
             ));
         }
-        column![heading("New sandbox", style::H1), steps.wrap(), body, nav]
-            .spacing(14)
-            .into()
+        let mut page = column![heading("New sandbox", style::H1), steps.wrap(), body].spacing(14);
+        if let (7, Some(e)) = (w.step, &w.create_error) {
+            page = page.push(self.banner(Tone::Err, small(format!("Not created: {e}"))));
+        }
+        page.push(nav).into()
     }
 
     pub fn profiles_view<'a>(&'a self) -> El<'a> {
@@ -533,6 +538,12 @@ impl App {
             .color(self.t.mu),
             self.card(items),
             row![
+                self.btn(
+                    "prof:save-as",
+                    "Save as…",
+                    Kind::Normal,
+                    Some(Message::Pick(crate::pick::Pick::Export(id.to_owned())))
+                ),
                 self.field(EXPORT_PATH, "~/profile.json", Length::Fixed(320.0)),
                 self.btn(
                     "prof:export",
@@ -558,6 +569,13 @@ impl App {
             ),
             heading("Import a profile", style::H1),
             row![
+                self.btn(
+                    "imp:choose",
+                    "Choose a file…",
+                    Kind::Primary,
+                    Some(Message::Pick(crate::pick::Pick::Import))
+                ),
+                small("or type its path:").color(self.t.mu),
                 self.field(
                     IMPORT_PATH,
                     "~/Downloads/profile.json",
@@ -588,8 +606,27 @@ impl App {
                         .spacing(8),
                     );
                 }
-                col = col.push(self.card(items)).push(
-                    row![grow(), self.btn("imp:cancel", "Cancel", Kind::Normal, Some(Message::Go(Page::Profiles))), self.btn("imp:confirm", "Import", Kind::Primary, Some(Message::ImportConfirm))]
+                col = col.push(self.card(items));
+                let confirm = match self.import_replaces(&c.id) {
+                    Some(old) => {
+                        let used = if old.used_by.is_empty() {
+                            "No sandbox is made from it.".to_owned()
+                        } else {
+                            format!(
+                                "Sandboxes made from it ({}) then show Review… to take its changes.",
+                                old.used_by.join(", ")
+                            )
+                        };
+                        col = col.push(self.banner(
+                            Tone::Warn,
+                            small(format!("You already have a profile “{}”: Replace saves this one in its place. {used}", c.id)),
+                        ));
+                        "Replace"
+                    }
+                    None => "Import",
+                };
+                col = col.push(
+                    row![grow(), self.btn("imp:cancel", "Cancel", Kind::Normal, Some(Message::Go(Page::Profiles))), self.btn("imp:confirm", confirm, Kind::Primary, Some(Message::ImportConfirm))]
                         .spacing(8),
                 );
             }
@@ -663,6 +700,12 @@ impl App {
                     row![
                         container(small("Location for new sandboxes")).width(220),
                         self.field(SET_LOCATION, "~/Sandboxes", Length::Fixed(280.0)),
+                        self.btn(
+                            "set:location-pick",
+                            "Choose a folder…",
+                            Kind::Normal,
+                            Some(Message::Pick(crate::pick::Pick::Location))
+                        ),
                         self.btn(
                             "set:location",
                             "Save",

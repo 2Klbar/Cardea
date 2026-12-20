@@ -13,7 +13,7 @@ use cardea_core::model::{OnFailure, Package, Scope};
 use cardea_core::services::{Instance, InstanceState};
 use cardea_core::state::{self, Action, Flags, State};
 use cardea_core::{apps, packages};
-use cardea_core::{builtin, load, risk, validate};
+use cardea_core::{builtin, load, profile_update, risk, validate};
 use cardea_engine::{Engine, Exec, Progress, Report, Sandbox, Started, Watch, files};
 use cardea_proto::{
     Disk, Error, ErrorCode, Event, ExecStarted, Method, ProfileInfo, Saved, Status, Summary, Task,
@@ -133,7 +133,10 @@ impl Daemon {
             let entry = match store::load_config(&r.folder)
                 .and_then(|c| store::secure_folder(&r.folder).map(|()| c))
             {
-                Ok(config) => Entry::new(config, r.folder.clone(), State::Stopped),
+                Ok(config) => {
+                    adopt_old_marker(&r.folder, &config.setup.first_start);
+                    Entry::new(config, r.folder.clone(), State::Stopped)
+                }
                 Err(e) => {
                     let mut config = Config::defaults(cardea_core::model::Trust::Work);
                     config.id = r.id.clone();
@@ -604,6 +607,14 @@ impl Daemon {
                     .unwrap_or_default())
             }),
             Method::Doctor {} => ok(crate::doctor::podman(&self.paths.podman).await),
+            Method::ProfileDiff { id } => self.profile_diff(&id),
+            Method::ProfileApply { id, keys } => {
+                let saved = self.profile_apply(&id, &keys).await;
+                if saved.is_ok() {
+                    self.kick_firewall(&id);
+                }
+                saved
+            }
             Method::SetFolders {
                 id,
                 folders,
@@ -1113,6 +1124,19 @@ impl Daemon {
         }
         let id = config.id.clone();
         let summary = self.register(&config, &folder)?;
+        // The profile as applied: what a later profile update compares with.
+        if let Some(profile) = config.profile.as_deref().and_then(|p| self.profile(p))
+            && let Err(e) = write_base(&folder, &profile)
+        {
+            eprintln!("cardea daemon: profile base of {id}: {e}");
+        }
+        // After the answer and outside the lock: the menu database and `xdg-mime` can be slow.
+        let (paths, menu_config) = (self.paths.clone(), config.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = menu::sync(&paths, &menu_config, true) {
+                eprintln!("cardea daemon: menu entries of {}: {e}", menu_config.id);
+            }
+        });
         self.emit(Event::Added {
             sandbox: summary.clone(),
         });
@@ -1143,14 +1167,17 @@ impl Daemon {
                 format!("{conflict}: a home is used by one sandbox only"),
             ));
         }
+        if let Some((field, problem)) = forbidden_path(&self.paths, config, folder, &inner) {
+            return Err(fail(
+                ErrorCode::InvalidConfig,
+                format!("  - {field}: {problem}: never mounted in a sandbox"),
+            ));
+        }
         // The registry on disk first, then memory (R5): a failure leaves nothing of this sandbox behind.
         let existed = folder.exists();
         let made = store::create_folder(folder)
             .and_then(|()| store::save_config(folder, config))
             .and_then(|()| {
-                if let Err(e) = menu::sync(&self.paths, config, true) {
-                    eprintln!("cardea daemon: menu entries of {}: {e}", config.id);
-                }
                 let mut registry = inner.registry.clone();
                 registry.schema = 1;
                 registry.sandboxes.push(Registered {
@@ -1342,16 +1369,22 @@ impl Daemon {
                 .map(|()| State::Stopped)
                 .map_err(|e| (State::BuildFailed, e)),
             Job::Start => self.start_all(config, p).await,
-            Job::Stop => engine
-                .stop(id, p)
-                .await
-                .map(|()| State::Stopped)
-                .map_err(|e| (State::Error, e)),
-            Job::Restart => {
+            Job::Stop => {
+                let _fw = self.firewall_lock.lock().await;
                 engine
-                    .stop(id, p.clone())
+                    .stop(id, p)
                     .await
-                    .map_err(|e| (State::Error, e))?;
+                    .map(|()| State::Stopped)
+                    .map_err(|e| (State::Error, e))
+            }
+            Job::Restart => {
+                {
+                    let _fw = self.firewall_lock.lock().await;
+                    engine
+                        .stop(id, p.clone())
+                        .await
+                        .map_err(|e| (State::Error, e))?;
+                }
                 self.set_state(id, State::Starting);
                 self.start_all(config, p).await
             }
@@ -1363,10 +1396,13 @@ impl Daemon {
                 if !was_running {
                     return Ok(State::Stopped);
                 }
-                engine
-                    .stop(id, p.clone())
-                    .await
-                    .map_err(|e| (State::Error, e))?;
+                {
+                    let _fw = self.firewall_lock.lock().await;
+                    engine
+                        .stop(id, p.clone())
+                        .await
+                        .map_err(|e| (State::Error, e))?;
+                }
                 self.set_state(id, State::Starting);
                 self.start_all(config, p).await
             }
@@ -1387,10 +1423,22 @@ impl Daemon {
                 format!("{conflict}; change {field} of one of them before starting"),
             ));
         }
+        let forbidden = forbidden_path(&self.paths, sb.config, sb.folder, &self.lock());
+        if let Some((field, problem)) = forbidden {
+            return Err((
+                State::Error,
+                format!("{problem}: never mounted in a sandbox; change {field} before starting"),
+            ));
+        }
+        // A firewall refresh started before this task (a config saved just before a restart) runs its commands in
+        // the sidecar this start replaces: it ends first (selftest 2026-12-12: a restart waited 15 minutes behind
+        // such a command, with Podman's database locked).
+        let fw = self.firewall_lock.lock().await;
         self.engine
             .start(sb, p.clone())
             .await
             .map_err(|e| (State::Error, e))?;
+        drop(fw);
         if let Err(e) = self.first_start(sb, &p).await {
             let _ = self.engine.stop(&sb.config.id, p).await;
             return Err((State::Error, e));
@@ -1464,17 +1512,19 @@ impl Daemon {
                 }
             }
         }
-        // A disposable home starts empty each time, so its script runs each time.
-        let marker = sb.folder.join("state/first-start-done");
-        if !c.setup.first_start.trim().is_empty() && (c.home.disposable || !marker.exists()) {
+        // A disposable home starts empty each time, so its script runs each time. The marker holds the script that
+        // ran: a changed one (a profile update) runs again at the next start.
+        let marker = marker_file(sb.folder);
+        let script = c.setup.first_start.clone();
+        if !script.trim().is_empty() && (c.home.disposable || first_start_due(&marker, &script)) {
             p.log("Running the first-start script");
-            let cmd = vec!["sh".into(), "-ec".into(), c.setup.first_start.clone()];
+            let cmd = vec!["sh".into(), "-ec".into(), script.clone()];
             let (code, out) = self.engine.run(id, cmd, false).await?;
             if code != 0 {
                 failed(format!("the first-start script failed (exit {code})"), &out)?;
             }
             // Only once a script ran: one added later still runs at the next start.
-            let _ = fs::write(&marker, "");
+            let _ = files::write_file(&marker, script.as_bytes(), files::PRIVATE_FILE);
         }
         Ok(())
     }
@@ -1772,6 +1822,55 @@ impl Daemon {
         Ok(Value::Null)
     }
 
+    /// The sandbox, its folder, its profile now and the profile as last applied.
+    fn profile_parts(&self, id: &str) -> Result<(Config, Config, Option<Config>), Error> {
+        let (config, folder) = self.with(id, |e| Ok((e.config.clone(), e.folder.clone())))?;
+        let pid = config.profile.clone().ok_or_else(|| {
+            fail(
+                ErrorCode::NotFound,
+                format!("{id} was not made from a profile"),
+            )
+        })?;
+        let profile = self.profile(&pid).ok_or_else(|| {
+            fail(
+                ErrorCode::NotFound,
+                format!("the profile {pid:?} of {id} no longer exists"),
+            )
+        })?;
+        let base = fs::read_to_string(base_file(&folder))
+            .ok()
+            .and_then(|t| load::config(&t, Kind::Profile).ok());
+        Ok((config, profile, base))
+    }
+
+    fn profile_diff(&self, id: &str) -> Reply {
+        let (config, profile, base) = self.profile_parts(id)?;
+        ok(cardea_proto::ProfileDiff {
+            profile: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            base_known: base.is_some(),
+            changes: profile_update::diff(base.as_ref(), &config, &profile),
+        })
+    }
+
+    /// Saves the sandbox with these changes, then the profile as its new base (**Call**: changes left unticked
+    /// are not proposed again; later changes of the profile are).
+    async fn profile_apply(&self, id: &str, keys: &[String]) -> Reply {
+        let (config, profile, _) = self.profile_parts(id)?;
+        let new = profile_update::apply(&config, &profile, keys);
+        validate::config(&new, Kind::Sandbox).map_err(|e| {
+            fail(
+                ErrorCode::InvalidConfig,
+                format!("the configuration is not valid:\n{e}"),
+            )
+        })?;
+        let saved = self.save_live(id, new).await?;
+        let folder = self.with(id, |e| Ok(e.folder.clone()))?;
+        write_base(&folder, &profile).map_err(internal)?;
+        self.log(id, &format!("Updated from profile {}", profile.id));
+        Ok(saved)
+    }
+
     async fn set_config(&self, id: &str, text: &str) -> Reply {
         let new = load::config(text, Kind::Sandbox).map_err(|e| {
             fail(
@@ -1872,6 +1971,12 @@ impl Daemon {
             return Err(fail(
                 ErrorCode::InvalidConfig,
                 format!("  - {field}: {conflict}: a home is used by one sandbox only"),
+            ));
+        }
+        if let Some((field, problem)) = forbidden_path(&self.paths, &new, &e.folder, &inner) {
+            return Err(fail(
+                ErrorCode::InvalidConfig,
+                format!("  - {field}: {problem}: never mounted in a sandbox"),
             ));
         }
         let e = inner.sandboxes.get_mut(id).expect("checked above");
@@ -2012,6 +2117,57 @@ fn home_conflict<'a>(
     None
 }
 
+/// `state/profile-base.json`: the profile as last applied to the sandbox.
+fn base_file(folder: &Path) -> PathBuf {
+    folder.join("state/profile-base.json")
+}
+
+fn write_base(folder: &Path, profile: &Config) -> Result<(), String> {
+    let state = folder.join("state");
+    files::create_dir(&state, files::PRIVATE_DIR).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
+    files::write_file(&base_file(folder), text.as_bytes(), files::PRIVATE_FILE)
+        .map_err(|e| e.to_string())
+}
+
+/// The first-start marker of a sandbox.
+fn marker_file(folder: &Path) -> PathBuf {
+    folder.join("state/first-start-done")
+}
+
+/// A marker from before 1.2 is empty: it stands for the script of the configuration as the daemon loads it, before
+/// any change of this version (a profile update) could replace that script without running the new one.
+fn adopt_old_marker(folder: &Path, script: &str) {
+    let marker = marker_file(folder);
+    if fs::read_to_string(&marker).is_ok_and(|ran| ran.is_empty()) {
+        let _ = files::write_file(&marker, script.as_bytes(), files::PRIVATE_FILE);
+    }
+}
+
+/// Whether the first-start script must run: never ran, or another script ran. An empty marker (from before 1.2,
+/// normally adopted when the daemon loads the sandbox) stands for the current script.
+fn first_start_due(marker: &Path, script: &str) -> bool {
+    match fs::read_to_string(marker) {
+        Err(_) => true,
+        Ok(ran) if ran.is_empty() => {
+            let _ = files::write_file(marker, script.as_bytes(), files::PRIVATE_FILE);
+            false
+        }
+        Ok(ran) => ran != script,
+    }
+}
+
+/// R15: a host path the sandbox may never mount ([`crate::host_paths`]), checked against every sandbox folder.
+fn forbidden_path(
+    paths: &Paths,
+    config: &Config,
+    folder: &Path,
+    inner: &Inner,
+) -> Option<(&'static str, String)> {
+    let folders: Vec<PathBuf> = inner.sandboxes.values().map(|e| e.folder.clone()).collect();
+    crate::host_paths::problem(paths, config, folder, &folders)
+}
+
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next()
@@ -2112,11 +2268,125 @@ mod tests {
         }
     }
 
+    /// A sandbox made from a profile takes the profile's later changes, keeping its own settings.
+    #[tokio::test]
+    async fn update_from_the_profile() {
+        let t = tempfile::tempdir().unwrap();
+        let d = open(t.path());
+        let profile = |packages: &str| {
+            format!(
+                r#"{{ "schema": 1, "id": "tp", "name": "Test profile", "base_image": "docker.io/library/debian:trixie-slim",
+                     "packages": [{packages}] }}"#
+            )
+        };
+        let import = |text: String, replace: bool| {
+            let d = d.clone();
+            async move {
+                d.handle(Method::ProfileImport {
+                    config: text,
+                    replace,
+                })
+                .await
+                .0
+            }
+        };
+        import(profile(""), false).await.unwrap();
+        d.handle(Method::Create {
+            profile: Some("tp".into()),
+            name: Some("Box".into()),
+            config: None,
+            location: None,
+        })
+        .await
+        .0
+        .unwrap();
+        assert!(base_file(&d.lock().sandboxes["box"].folder).exists());
+        let diff = |d: &Arc<Daemon>| -> cardea_proto::ProfileDiff {
+            serde_json::from_value(d.profile_diff("box").unwrap()).unwrap()
+        };
+        assert!(diff(&d).base_known && diff(&d).changes.is_empty());
+        import(profile(r#"{ "source": "system", "name": "htop" }"#), true)
+            .await
+            .unwrap();
+        let changes = diff(&d).changes;
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].ticked && changes[0].key == "packages/system/htop");
+        for _ in 0..100 {
+            if d.lock().sandboxes["box"].task.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        d.handle(Method::ProfileApply {
+            id: "box".into(),
+            keys: vec![changes[0].key.clone()],
+        })
+        .await
+        .0
+        .unwrap();
+        assert_eq!(d.lock().sandboxes["box"].config.packages[0].name, "htop");
+        assert_eq!(d.lock().sandboxes["box"].config.name, "Box");
+        assert!(diff(&d).changes.is_empty());
+        // A sandbox not made from a profile has nothing to compare.
+        assert!(d.profile_diff("nope").is_err());
+    }
+
+    /// The first-start script runs again only when it changed; a 1.1 marker (empty) counts as the current one.
+    #[test]
+    fn first_start_runs_again_when_changed() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("first-start-done");
+        assert!(first_start_due(&marker, "a"));
+        fs::write(&marker, "").unwrap();
+        assert!(!first_start_due(&marker, "a"));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "a");
+        assert!(!first_start_due(&marker, "a"));
+        assert!(first_start_due(&marker, "a\nb"));
+    }
+
+    /// A 1.1 marker is adopted when the daemon loads the sandbox, so a profile update made before the next start
+    /// still runs the new script (self-test 2026-12-20: the FreeCAD part never ran on a sandbox made in 1.1).
+    #[tokio::test]
+    async fn old_marker_is_adopted_at_load() {
+        let t = tempfile::tempdir().unwrap();
+        let d = open(t.path());
+        let mut config = Config::defaults(cardea_core::model::Trust::Work);
+        config.setup.first_start = "echo old".into();
+        config.id = "box".into();
+        config.name = "Box".into();
+        d.handle(Method::Create {
+            profile: None,
+            name: Some("Box".into()),
+            config: Some(serde_json::to_string(&config).unwrap()),
+            location: None,
+        })
+        .await
+        .0
+        .unwrap();
+        let folder = d.lock().sandboxes["box"].folder.clone();
+        let marker = marker_file(&folder);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, "").unwrap();
+        drop(d);
+        let d = open(t.path());
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            d.lock().sandboxes["box"].config.setup.first_start
+        );
+        // The script then changes (a profile update): it is due.
+        assert!(first_start_due(&marker, "echo new"));
+    }
+
+    /// A daemon on a fake engine, with its files under `root`.
+    pub fn open(root: &Path) -> Arc<Daemon> {
+        Daemon::open(paths(root), Arc::new(Fake)).unwrap()
+    }
+
     fn paths(root: &Path) -> Paths {
         Paths {
             config: root.join("config"),
             data: root.join("data"),
-            runtime: root.join("runtime"),
+            runtime: root.join("run/cardea"),
             sandboxes: root.join("Sandboxes"),
             home: root.to_path_buf(),
             podman: root.join("podman.sock"),
@@ -2290,7 +2560,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = paths(t.path());
         let d = Daemon::open(p.clone(), Arc::new(Fake)).unwrap();
-        let h = t.path().join("h");
+        let h = t.path().join("homes/h");
         create(&d, &with_home("a", &h)).await.unwrap();
         // The same home through a link: refused, both sandboxes named.
         std::os::unix::fs::symlink(&h, t.path().join("alias")).unwrap();
@@ -2307,19 +2577,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.message.contains("is inside"), "{}", e.message);
-        let e = create(&d, &with_home("b", t.path())).await.unwrap_err();
+        let e = create(&d, &with_home("b", &t.path().join("homes")))
+            .await
+            .unwrap_err();
         assert!(e.message.contains("contains"), "{}", e.message);
+        // R15: the user's keys are never a sandbox home.
+        let e = create(&d, &with_home("b", &t.path().join(".ssh")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("your SSH keys"), "{}", e.message);
         // A shared folder inside another sandbox's home, and the reverse.
         let e = create(&d, &with_folder("b", &h.join("project")))
             .await
             .unwrap_err();
         assert!(e.message.contains("shared folder"), "{}", e.message);
-        // A default home (~/Sandboxes/dflt/home): sharing the whole Sandboxes folder contains it.
+        // A default home (~/Sandboxes/dflt/home): sharing the whole Sandboxes folder contains it (R13); a
+        // sandbox's state folder is refused too (R15).
         create(&d, &config("dflt")).await.unwrap();
         let e = create(&d, &with_folder("b", &p.sandboxes))
             .await
             .unwrap_err();
         assert!(e.message.contains("contains"), "{}", e.message);
+        let e = create(&d, &with_folder("b", &p.sandboxes.join("dflt/state")))
+            .await
+            .unwrap_err();
+        assert!(
+            e.message.contains("inside a sandbox folder"),
+            "{}",
+            e.message
+        );
         // Unrelated: fine, including a name that only starts the same.
         create(&d, &with_home("b", &t.path().join("h2")))
             .await
@@ -2406,7 +2692,7 @@ mod tests {
         (saved, d, t)
     }
 
-    /// 1.1.6: new limits reach a running sandbox without a restart; a restart is asked only if that fails.
+    /// New limits reach a running sandbox without a restart; a restart is asked only if that fails.
     #[tokio::test]
     async fn limits_change_live() {
         let (saved, d, _t) = change_limits(Arc::new(Fake)).await;

@@ -321,6 +321,10 @@ pub enum KeyringMode {
 #[serde(deny_unknown_fields)]
 pub struct Security {
     pub seccomp: bool,
+    /// Programs may create nested user namespaces (Flatpak, bubblewrap, Podman, Chromium's own sandbox). Off: a
+    /// stricter seccomp profile also blocks io_uring, userfaultfd, the kernel keyring, bpf and perf.
+    #[serde(default = "yes")]
+    pub nested_namespaces: bool,
     /// Isolated UID (`--userns=auto`) instead of the user's own (`keep-id`).
     pub isolated_uid: bool,
     /// Most memory the sandbox may use, in GB; `None`: no limit.
@@ -337,6 +341,7 @@ impl Default for Security {
     fn default() -> Self {
         Security {
             seccomp: true,
+            nested_namespaces: true,
             isolated_uid: false,
             ram_limit_gb: None,
             cpu_limit_percent: None,

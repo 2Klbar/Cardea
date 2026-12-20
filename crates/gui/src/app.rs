@@ -12,7 +12,9 @@ use cardea_core::model::{
 use cardea_core::packages::PackageInfo;
 use cardea_core::services::Instance;
 use cardea_core::state::{self, Action, State};
-use cardea_proto::{Check, Disk, ErrorCode, Event, Hello, Method, ProfileInfo, Status, Summary};
+use cardea_proto::{
+    Check, Disk, ErrorCode, Event, Hello, Method, ProfileDiff, ProfileInfo, Status, Summary,
+};
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::operation::{self, RelativeOffset};
@@ -138,6 +140,10 @@ pub struct Wizard {
     pub folders: Vec<Folder>,
     /// The sandbox being built (step 8).
     pub created: Option<String>,
+    /// Create was clicked and the daemon has not answered yet.
+    pub creating: bool,
+    /// Why the daemon refused the create: shown on the summary, Create usable again.
+    pub create_error: Option<String>,
 }
 
 /// Icon colours offered by the wizard.
@@ -204,6 +210,11 @@ pub enum Dialog {
         config: Box<Config>,
         warnings: Vec<String>,
         ack: bool,
+    },
+    /// The changes of a sandbox's profile, with the keys to apply.
+    ProfileUpdate {
+        id: String,
+        keys: std::collections::BTreeSet<String>,
     },
     /// The keyring password for a start.
     Password {
@@ -336,6 +347,10 @@ pub enum Message {
     WizFolderMode(usize),
     WizCreate,
     ImportRead,
+    /// Open the desktop's file window.
+    Pick(crate::pick::Pick),
+    /// What the file window gave.
+    Picked(crate::pick::Pick, crate::pick::Picked),
     ImportConfirm,
     ProfileExport(String),
     ProfileDelete(String),
@@ -373,6 +388,10 @@ pub enum Message {
     ProtectAdd,
     ProtectRemove(String),
     RiskAck(bool),
+    /// Open the review of what a sandbox's profile changed.
+    ProfileReview(String),
+    /// Tick or untick one change of that review.
+    ProfileTick(String),
     NetEnable(bool),
     NetReset,
     NetAnswer(Blocked),
@@ -439,6 +458,8 @@ pub struct App {
     /// The profile file being reviewed: its text, or why it cannot be read.
     pub import: Option<Result<(String, Config), String>>,
     pub settings: Option<Settings>,
+    /// What each sandbox's profile changed since it was applied (only sandboxes made from a profile).
+    pub profile_diffs: HashMap<String, ProfileDiff>,
     /// The last requirements check: desktop session, then Podman.
     pub checks: Option<Vec<Check>>,
     pub disks: HashMap<String, Disk>,
@@ -490,6 +511,7 @@ impl App {
             profile_configs: HashMap::new(),
             import: None,
             settings: None,
+            profile_diffs: HashMap::new(),
             checks: None,
             disks: HashMap::new(),
             system_dark: false,
@@ -550,6 +572,12 @@ impl App {
 
     pub fn summary(&self, id: &str) -> Option<&Summary> {
         self.sandboxes.iter().find(|s| s.id == id)
+    }
+
+    /// The profile of yours that importing a profile with this id replaces (built-in ones are never replaced:
+    /// the daemon refuses their id).
+    pub fn import_replaces(&self, id: &str) -> Option<&ProfileInfo> {
+        self.profiles.iter().find(|p| p.id == id && !p.builtin)
     }
 
     fn call(&mut self, method: Method, then: Then) {
@@ -745,6 +773,8 @@ impl App {
                     trust: Trust::Work,
                     folders: Vec::new(),
                     created: None,
+                    creating: false,
+                    create_error: None,
                 });
                 for k in [
                     WIZ_NAME,
@@ -825,6 +855,13 @@ impl App {
             Message::WizCreate => match self.wiz_build() {
                 Ok((config, location)) => match serde_json::to_string_pretty(&config) {
                     Ok(text) => {
+                        if let Some(w) = &mut self.wizard {
+                            if w.creating {
+                                return Task::none();
+                            }
+                            w.creating = true;
+                            w.create_error = None;
+                        }
                         self.logs.insert(config.id.clone(), Vec::new());
                         self.call(
                             Method::Create {
@@ -840,6 +877,40 @@ impl App {
                 },
                 Err(e) => self.notice = Some(e),
             },
+            Message::Pick(what) => {
+                return Task::perform(crate::pick::pick(what.clone()), move |p| {
+                    Message::Picked(what.clone(), p)
+                });
+            }
+            Message::Picked(what, picked) => {
+                use crate::pick::{Pick, Picked};
+                let path = match picked {
+                    Picked::Chosen(p) => p,
+                    Picked::Cancelled => return Task::none(),
+                    Picked::Unavailable => {
+                        self.notice = Some("No file window available: type the path".into());
+                        return Task::none();
+                    }
+                };
+                match what {
+                    Pick::Import => {
+                        self.fields.insert(IMPORT_PATH, path);
+                        return self.update(Message::ImportRead);
+                    }
+                    Pick::Export(id) => {
+                        self.fields.insert(EXPORT_PATH, path);
+                        return self.update(Message::ProfileExport(id));
+                    }
+                    Pick::Location => {
+                        self.fields.insert(SET_LOCATION, path.clone());
+                        if let Some(s) = &self.settings {
+                            let mut n = s.clone();
+                            n.sandbox_location = Some(path);
+                            return self.update(Message::SettingsSave(Box::new(n)));
+                        }
+                    }
+                }
+            }
             Message::ImportRead => {
                 let path = self.expand(&self.value(IMPORT_PATH));
                 self.import = Some(
@@ -853,13 +924,11 @@ impl App {
                 );
             }
             Message::ImportConfirm => {
-                if let Some(Ok((text, _))) = &self.import {
+                if let Some(Ok((text, c))) = &self.import {
                     let config = text.clone();
+                    let replace = self.import_replaces(&c.id).is_some();
                     self.call(
-                        Method::ProfileImport {
-                            config,
-                            replace: false,
-                        },
+                        Method::ProfileImport { config, replace },
                         Then::ProfilesChanged,
                     );
                 }
@@ -1063,6 +1132,13 @@ impl App {
                 Some(Dialog::Password { pending, value }) => {
                     self.call(pending.method(Some(value)), Then::Unlock(pending));
                 }
+                Some(Dialog::ProfileUpdate { id, keys }) => self.call(
+                    Method::ProfileApply {
+                        id: id.clone(),
+                        keys: keys.into_iter().collect(),
+                    },
+                    Then::ProfileApplied(id),
+                ),
                 None => {}
             },
             Message::Cancel => self.dialog = None,
@@ -1153,6 +1229,24 @@ impl App {
                     let folders = c.folders.clone();
                     self.protect_new.clear();
                     self.set_folders(folders, Some(names));
+                }
+            }
+            Message::ProfileReview(id) => {
+                if let Some(d) = self.profile_diffs.get(&id) {
+                    let keys = d
+                        .changes
+                        .iter()
+                        .filter(|c| c.ticked)
+                        .map(|c| c.key.clone())
+                        .collect();
+                    self.dialog = Some(Dialog::ProfileUpdate { id, keys });
+                }
+            }
+            Message::ProfileTick(key) => {
+                if let Some(Dialog::ProfileUpdate { keys, .. }) = &mut self.dialog
+                    && !keys.remove(&key)
+                {
+                    keys.insert(key);
                 }
             }
             Message::RiskAck(a) => {
@@ -1515,6 +1609,12 @@ impl App {
             }
             _ => {}
         }
+        if let Page::Sandbox(id, Section::Overview) = &page {
+            self.call(
+                Method::ProfileDiff { id: id.clone() },
+                Then::ProfileDiff(id.clone()),
+            );
+        }
         if let Page::Sandbox(id, Section::Network) = &page {
             self.call(Method::Net { id: id.clone() }, Then::Net(id.clone()));
         }
@@ -1612,6 +1712,24 @@ impl App {
                         )
                     }
                     Then::Firewall => self.notice = Some(e),
+                    Then::ProfileDiff(id) => {
+                        self.profile_diffs.remove(&id);
+                    }
+                    // The summary shows why, and Create can be clicked again.
+                    Then::Created => match &mut self.wizard {
+                        Some(w) => {
+                            w.creating = false;
+                            w.create_error = Some(e);
+                        }
+                        None => self.notice = Some(e),
+                    },
+                    Then::ProfileApplied(id) => {
+                        self.notice = Some(e);
+                        self.call(
+                            Method::ProfileDiff { id: id.clone() },
+                            Then::ProfileDiff(id),
+                        );
+                    }
                     _ => {}
                 }
                 return;
@@ -1682,6 +1800,7 @@ impl App {
             }
             Then::Created => {
                 if let (Some(s), Some(w)) = (parse::<Summary>(value), &mut self.wizard) {
+                    w.creating = false;
                     w.created = Some(s.id);
                     w.step = 8;
                 }
@@ -1704,9 +1823,29 @@ impl App {
                     self.disks.insert(id, d);
                 }
             }
+            Then::ProfileDiff(id) => {
+                if let Some(d) = parse::<ProfileDiff>(value) {
+                    self.profile_diffs.insert(id, d);
+                }
+            }
+            Then::ProfileApplied(id) => {
+                self.call(Method::Status { id: id.clone() }, Then::Status(id.clone()));
+                self.call(
+                    Method::ProfileDiff { id: id.clone() },
+                    Then::ProfileDiff(id),
+                );
+            }
             Then::ProfilesChanged => {
                 self.import = None;
                 self.call(Method::Profiles {}, Then::Profiles);
+                // A changed profile may bring changes to its sandboxes.
+                let ids: Vec<String> = self.profile_diffs.keys().cloned().collect();
+                for id in ids {
+                    self.call(
+                        Method::ProfileDiff { id: id.clone() },
+                        Then::ProfileDiff(id),
+                    );
+                }
                 if matches!(self.page, Page::Import | Page::Profile(_)) {
                     self.page = Page::Profiles;
                 }
@@ -1825,7 +1964,8 @@ impl App {
                 Dialog::Stop(id)
                 | Dialog::Delete { id, .. }
                 | Dialog::Risk { id, .. }
-                | Dialog::Change { id, .. },
+                | Dialog::Change { id, .. }
+                | Dialog::ProfileUpdate { id, .. },
             ) => Some(id.clone()),
             Some(Dialog::Password { pending, .. }) => Some(pending.id().to_owned()),
             None => None,
@@ -1980,5 +2120,102 @@ pub fn slug(name: &str) -> String {
         "sandbox".into()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pick::{Pick, Picked};
+
+    /// Importing a profile with the id of one of yours replaces it; a new id, or a built-in one, does not.
+    #[test]
+    fn import_replaces_a_profile_of_yours() {
+        let (mut app, _) = App::new(Some(false), None);
+        let (tx, mut rx) = mpsc::unbounded();
+        app.link = Link::Ready(tx);
+        let info = |id: &str, builtin: bool| ProfileInfo {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            builtin,
+            icon: None,
+            base_image: String::new(),
+            packages: 0,
+            apps: 0,
+            used_by: vec!["box".into()],
+        };
+        app.profiles = vec![info("claude", false), info("empty", true)];
+        for (id, replace) in [("claude", true), ("other", false), ("empty", false)] {
+            let text = format!(
+                r#"{{ "schema": 1, "id": "{id}", "name": "P", "base_image": "docker.io/library/debian:trixie-slim" }}"#
+            );
+            let config =
+                cardea_core::load::config(&text, cardea_core::model::Kind::Profile).unwrap();
+            app.import = Some(Ok((text, config)));
+            let _ = app.update(Message::ImportConfirm);
+            let call = rx.try_recv().unwrap();
+            assert!(
+                matches!(call.method, Method::ProfileImport { replace: r, .. } if r == replace),
+                "{id}"
+            );
+        }
+    }
+
+    /// What the file window gives fills the field and goes on; a cancel changes nothing.
+    #[test]
+    fn picked_files_fill_the_field() {
+        let (mut app, _) = App::new(Some(false), None);
+        let file = std::env::temp_dir().join(format!("cardea-pick-{}.json", std::process::id()));
+        std::fs::write(
+            &file,
+            r#"{ "schema": 1, "id": "picked", "name": "Picked", "base_image": "docker.io/library/debian:trixie-slim" }"#,
+        )
+        .unwrap();
+        let path = file.display().to_string();
+        let _ = app.update(Message::Picked(Pick::Import, Picked::Chosen(path.clone())));
+        assert_eq!(app.value(IMPORT_PATH), path);
+        assert!(matches!(&app.import, Some(Ok((_, c))) if c.id == "picked"));
+        std::fs::remove_file(&file).unwrap();
+        // Cancelled: the field and the review stay.
+        let _ = app.update(Message::Picked(Pick::Import, Picked::Cancelled));
+        assert_eq!(app.value(IMPORT_PATH), path);
+        assert!(app.notice.is_none());
+        // No portal: said, and the typed path still works.
+        let _ = app.update(Message::Picked(Pick::Location, Picked::Unavailable));
+        assert!(app.notice.as_deref().unwrap().contains("type the path"));
+    }
+
+    /// A refused create comes back on the summary with Create usable again; an accepted one opens step 8.
+    #[test]
+    fn create_answers_on_the_summary() {
+        let (mut app, _) = App::new(Some(false), None);
+        let _ = app.update(Message::WizardOpen(Some("empty".into())));
+        let w = app.wizard.as_mut().unwrap();
+        w.step = 7;
+        w.creating = true;
+        app.on_reply(
+            Then::Created,
+            Err(cardea_proto::Error {
+                code: ErrorCode::AlreadyExists,
+                message: "a sandbox \"box\" already exists".into(),
+            }),
+        );
+        let w = app.wizard.as_ref().unwrap();
+        assert!(!w.creating && w.step == 7);
+        assert!(
+            w.create_error
+                .as_deref()
+                .unwrap()
+                .contains("already exists")
+        );
+        app.wizard.as_mut().unwrap().creating = true;
+        let summary = serde_json::json!({ "id": "box", "name": "Box", "icon": null, "state": "building",
+            "flags": cardea_core::state::Flags::default(), "error": null, "task": null, "warnings": [],
+            "folder": "/s/box" });
+        serde_json::from_value::<Summary>(summary.clone()).expect("a summary");
+        app.on_reply(Then::Created, Ok(summary));
+        let w = app.wizard.as_ref().unwrap();
+        assert!(!w.creating && w.step == 8 && w.created.as_deref() == Some("box"));
     }
 }

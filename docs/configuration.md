@@ -43,6 +43,7 @@ cardea profile show empty
 |---|---|
 | Ids (sandbox, profile, app, service, source, repository) | 1 to 32 lowercase letters, digits and `-`, not starting or ending with `-` |
 | Host paths | Absolute and clean: no `.`, `..`, `//`, `:` or trailing `/` |
+| Shared folders and a chosen home (`folders[].host`, `home.path`) | Never your home itself, `~/.ssh`, `~/.config`, the session's runtime folder or another protected folder, on the real path (links followed), when saved and before each start: the list is in [Commands, shared folders](commands.md#shared-folders) |
 | Mount points | As host paths, and never on, inside or above a system folder (`/usr`, `/etc`, `/bin`, `/lib`, `/proc`, `/sys`, `/dev`); never two folders on the same point; never over the home |
 | Base image | Full reference with its registry, such as `docker.io/library/debian:trixie-slim` |
 | Third-party apt repositories | `https://` addresses and the key's 40-character fingerprint |

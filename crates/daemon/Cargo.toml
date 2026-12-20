@@ -16,7 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+flate2.workspace = true
+fontdb.workspace = true
 resvg.workspace = true
+ttf-parser.workspace = true
 
 [lints]
 workspace = true

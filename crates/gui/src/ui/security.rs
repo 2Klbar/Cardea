@@ -43,8 +43,8 @@ impl App {
                             automatically."
             }
             Trust::Untrusted => {
-                "Untrusted: an isolated user ID, a fresh home at each start, blocked connections dropped \
-                                 silently, no keyring, limited RAM, CPU and processes. Loosening one of these asks \
+                "Untrusted: an isolated user ID, a fresh home at each start, no nested namespaces, blocked \
+                                 connections dropped silently, no keyring, limited RAM, CPU and processes. Loosening one of these asks \
                                  for confirmation."
             }
         };
@@ -80,6 +80,19 @@ impl App {
                     small("Off is risky: needed by some virtual machine tools only.")
                         .color(self.t.mu)
                         .into(),
+                ),
+                line(
+                    "Nested namespaces",
+                    toggle(
+                        "sec:nested",
+                        c.security.nested_namespaces,
+                        change(&|n| n.security.nested_namespaces = !n.security.nested_namespaces)
+                    ),
+                    small(
+                        "For Flatpak, bubblewrap or Podman inside. Off also blocks io_uring, bpf and the kernel keyring."
+                    )
+                    .color(self.t.mu)
+                    .into(),
                 ),
                 line(
                     "Isolated user ID",

@@ -17,6 +17,7 @@ mod folders;
 mod links;
 mod net;
 mod packages;
+mod profile_update;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -184,6 +185,19 @@ enum Command {
     },
     /// Check that this host can run sandboxes: session, tray, Podman
     Doctor,
+    /// Take what a sandbox's profile changed since it was applied; the sandbox's own settings are kept
+    ProfileUpdate {
+        id: String,
+        /// Only show the changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply what is ticked without asking (never conflicts nor changes that widen access)
+        #[arg(long)]
+        all: bool,
+        /// Apply exactly this change (repeatable): to take a conflict or a change that widens access
+        #[arg(long = "key")]
+        keys: Vec<String>,
+    },
     /// Open the manager window
     Gui,
     /// Start the tray icon at login, or not
@@ -204,6 +218,9 @@ enum Command {
         #[arg(long)]
         sandbox: Option<String>,
     },
+    /// Print the Wayland protocols a sandbox may see, one per line (tests)
+    #[command(hide = true)]
+    WaylandProtocols,
     /// Send a link to the daemon as if a running sandbox had opened it (tests: no relay, no FIFO)
     #[command(hide = true)]
     LinkSend { sandbox: String, url: String },
@@ -321,6 +338,12 @@ fn run(cli: Cli) -> Result<(), String> {
             },
             sandbox,
         ),
+        Command::WaylandProtocols => {
+            for p in cardea_daemon::wayland::allowed(cardea_core::model::Clipboard::Shared) {
+                println!("{p}");
+            }
+            Ok(())
+        }
         Command::LinkRelay { fifo, sandbox } => links::relay(&fifo, &sandbox),
         Command::LinkSend { sandbox, url } => {
             let (_, mut c) = connect()?;
@@ -338,6 +361,12 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Check { kind, file } => check(kind, &file),
         Command::Doctor => doctor::run(),
+        Command::ProfileUpdate {
+            id,
+            dry_run,
+            all,
+            keys,
+        } => profile_update::run(id, dry_run, all, keys),
         Command::Gui => {
             let gui = cardea_daemon::terminal::cardea().with_file_name("cardea-gui");
             let program = if gui.is_file() {

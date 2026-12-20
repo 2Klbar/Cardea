@@ -16,6 +16,8 @@ cardea-core.workspace = true
 cardea-proto.workspace = true
 cardea-daemon.workspace = true
 iced = { version = "0.14.0", features = ["tokio", "canvas"] }
+# The desktop's own file window, through the XDG desktop portal only: no GTK linked.
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time", "macros"] }

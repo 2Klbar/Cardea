@@ -22,7 +22,7 @@ flowchart TB
 
 | Crate | Kind | Role |
 |---|---|---|
-| `cardea-core` | library, pure | Data model, JSON loading and validation, trust presets, risk warnings, Containerfile and container spec generation, nftables rulesets, link checks. No I/O towards Podman. |
+| `cardea-core` | library, pure | Data model, JSON loading and validation, trust presets, risk warnings, Containerfile and container spec generation, seccomp profile, nftables rulesets, link checks, profile update diffs. No I/O towards Podman. |
 | `cardea-proto` | library | The control socket protocol: requests, responses, events. |
 | `cardea-engine` | library | What builds, starts and stops sandboxes: the Podman engine and its libpod REST client. |
 | `cardea-daemon` | library + `cardea daemon` | The only process that talks to Podman. Owns files, states and tasks; serves the control socket. |
@@ -81,10 +81,11 @@ the `Method` and `Event` enums of `cardea-proto`.
 | Module | Content |
 |---|---|
 | `daemon.rs` | The sandboxes, their lifecycle and tasks, the handling of every request |
-| `server.rs` | The control socket and its access check |
+| `server.rs` | The control socket and its access check; slow requests (disk usage, packages, services, deletion…) run on their own task and answer with their id, so they never hold up the others of the same connection |
 | `store.rs` | Files on disk: registry, settings, user profiles, sandbox configs, logs (atomic writes) |
 | `paths.rs` | Where every file lives |
-| `menu.rs` | Host menu entries of sandbox apps and their icons |
+| `host_paths.rs` | Host folders a sandbox may never mount, checked on canonical paths when a configuration is saved and before every start |
+| `menu.rs` | Host menu entries of sandbox apps and their icons, with the Cardea badge |
 | `wayland.rs` | The Wayland filter |
 | `daemon/links.rs` | Incoming and outgoing links |
 | `terminal.rs` | Opening a host terminal that runs a `cardea` command |
@@ -122,7 +123,8 @@ A start, in order:
    ruleset. The app container never starts before the rules are confirmed.
 4. `engine::folders` resolves shared folders; protected paths inside read-write folders are re-mounted read-only.
 5. `core::spec` builds the app container spec; only what it lists is mounted, never `control.sock` or
-   `podman.sock`.
+   `podman.sock`. Without nested namespaces, `core::seccomp` adds its denials to the host's default seccomp
+   profile.
 6. The first-start packages and script run in the home; then services and apps.
 
 ## Configuration as data
@@ -156,6 +158,7 @@ described in [Configuration files](configuration.md).
 view module per page; `conn.rs` keeps one connection to the daemon and turns replies and events into messages.
 iced has no keyboard focus on buttons, so `focus.rs` adds a focus layer: each control registers itself while the
 view is built and Tab moves along that list. `style.rs` holds the design tokens of the light and dark themes.
+`pick.rs` opens the desktop's own file windows through the XDG desktop portal.
 
 ## Development
 
@@ -166,6 +169,6 @@ view is built and Tab moves along that list. `style.rs` holds the design tokens 
 | `scripts/install-dev.sh` | Installs this checkout for the current user (binaries, user unit, menu entry) |
 | `scripts/build-deb.sh` | `dist/cardea_<version>_<arch>.deb` |
 | `scripts/build-rpm.sh` | `dist/cardea-<version>-1.<arch>.rpm` |
-| `scripts/selftest.sh` | End-to-end test on a real install; writes a Markdown report |
+| `scripts/selftest.sh` | End-to-end test on a real install; writes a Markdown report (`--list`, `--only STEPS`) |
 
 Golden files for the generated Containerfiles, specs and rulesets are in `crates/core/tests/golden/`.
